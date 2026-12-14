@@ -76,6 +76,13 @@ enum AuthIdType
 public const int MaxClients;   /**< Maximum number of players the server supports (dynamic) */
 
 /**
+ * Player limit advertised to the local Black Mesa client, including remote connections.
+ * Mirrors the client's global maxClients field, which can retain its last value
+ * after disconnect. Zero without client globals. Server player APIs use MaxClients.
+ */
+public const int MaxClientsClient;
+
+/**
  * Called on client connection.  If you return true, the client will be allowed in the server.
  * If you return false (or return nothing), the client will be rejected.  If the client is 
  * rejected by this forward or any other, OnClientDisconnect will not be called.
@@ -267,6 +274,11 @@ forward void OnClientLanguageChanged(int client, int language);
 native int GetMaxClients();
 
 /**
+ * Returns MaxClientsClient, which can remain nonzero after disconnect.
+ */
+native int GetMaxClientsClient();
+
+/**
  * Returns the maximum number of human players allowed on the server.  This is 
  * a game-specific function used on newer games to limit the number of humans
  * that can join a game and can be lower than MaxClients. It is the number often
@@ -288,6 +300,107 @@ native int GetMaxHumanPlayers();
  * @return              Client count in the server.
  */
 native int GetClientCount(bool inGameOnly=true);
+
+/**
+ * Return local player for client plugins. Not being used by dedicated server.
+ *
+ * @note                An unavailable client logs a warning once and returns -1
+ *                      without interrupting the plugin.
+ *
+ * @return              Local player index.
+ * @error               Not available client in environment.
+ */
+native int GetLocalPlayerClient();
+
+/**
+ * Black Mesa client-side player notifications. Slots range from 1 through
+ * MaxClientsClient, independently of the local server's MaxClients. Events
+ * are reconciled with userinfo after network updates and at map startup.
+ * Existing players may pass through several stages in a single update.
+ * A connection can end before confirmation or activation. A map shutdown
+ * clears all observed slots before OnMapEndClient, also on a save reload.
+ * Late-loaded plugins can enumerate the current slots in OnMapStartClient.
+ */
+
+/**
+ * First observation of a player. The slot, serial and UserID are valid here.
+ * This is a notification only. The client cannot reject a connection.
+ */
+forward void OnClientConnectClient(int client);
+
+/** Called once the player's userinfo entry has been confirmed. */
+forward void OnClientConnectedClient(int client);
+
+/**
+ * Called once per serial after userinfo confirmation and player_activate,
+ * or when a snapshot establishes a local player or player entity. This does
+ * not guarantee the entity is currently visible or available.
+ */
+forward void OnClientPutInServerClient(int client);
+
+/**
+ * The confirmed userinfo record changed, e.g. name or custom files.
+ * Changes to private server-side client settings are not available.
+ */
+forward void OnClientInfoChangedClient(int client);
+
+/** The old name, UserID, serial and in-game state are still available. */
+forward void OnClientDisconnectClient(int client);
+
+/** The slot has been cleared and the old serial no longer resolves. */
+forward void OnClientDisconnectClient_Post(int client);
+
+/** Whether the local engine is connected. False without a local client. */
+native bool IsLocalClientConnected();
+
+/** Whether the local engine is in game. False without a local client. */
+native bool IsLocalClientInGame();
+
+/**
+ * Includes provisional connections before the userinfo record is received.
+ * @error Invalid client index.
+ */
+native bool IsClientConnectedClient(int client);
+
+/**
+ * Whether the slot has reached OnClientPutInServerClient.
+ * @error Invalid client index.
+ */
+native bool IsClientInGameClient(int client);
+
+/**
+ * Returns the fakeplayer flag from client-side player information.
+ * @error Invalid or disconnected client.
+ */
+native bool IsFakeClientClient(int client);
+
+/** Counts active players, or all observed connections when false. */
+native int GetClientCountClient(bool inGameOnly = true);
+
+/**
+ * Returns the UserID assigned by the server observed by this client.
+ * @error Invalid or disconnected client.
+ */
+native int GetClientUserIdClient(int client);
+
+/** Returns the client-side slot for a UserID, or 0 if unknown. */
+native int GetClientOfUserIdClient(int userid);
+
+/**
+ * Returns a client-side serial, independent of server-side player serials.
+ * @error Invalid or disconnected client.
+ */
+native int GetClientSerialClient(int client);
+
+/** Returns the current client-side slot, or 0 for an expired or invalid serial. */
+native int GetClientFromSerialClient(int serial);
+
+/**
+ * Copies the cached player name as UTF-8, including during disconnect.
+ * @return True on success.
+ * @error Invalid or disconnected client.
+ */
+native bool GetClientNameClient(int client, char[] name, int maxlen);
 
 /**
  * Returns the client's name.

@@ -80,7 +80,11 @@ methodmap Event < Handle
 	//
 	// @param dontBroadcast Optional boolean that determines if event should be broadcast to clients.
 	public native void Fire(bool dontBroadcast=false);
-	
+
+	// Dispatches a created event on the local Black Mesa client and closes
+	// the handle. There is no network transmission or server callback.
+	public native void FireClient();
+
 	// Fires a game event to only the specified client.
 	//
 	// Unlike Fire, this function DOES NOT close the event Handle.
@@ -156,6 +160,7 @@ methodmap Event < Handle
 	// @param maxlength    Maximum length of string buffer.
 	public native void GetName(char[] name, int maxlength);
 
+	// Always true in a client callback. Writes there are ignored.
 	// Sets whether an event's broadcasting will be disabled or not.
 	//
 	// This has no effect on events Handles that are not from HookEvent
@@ -198,6 +203,24 @@ native bool HookEventEx(const char[] name, EventHook callback, EventHookMode mod
 native void UnhookEvent(const char[] name, EventHook callback, EventHookMode mode=EventHookMode_Post);
 
 /**
+ * Hooks both network-delivered and locally fired events on the Black Mesa
+ * client in this process. The callback receives dontBroadcast=true. A Pre
+ * callback returning Plugin_Handled blocks local delivery to all listeners.
+ * Post reads a snapshot taken after Pre, including when delivery was blocked.
+ *
+ * @return              False for an unknown event or unavailable local client.
+ * @error               Invalid callback or mode.
+ */
+native bool HookEventExClient(const char[] name, EventHook callback, EventHookMode mode=EventHookMode_Post);
+
+/**
+ * Removes one matching client registration. Server hooks are independent.
+ *
+ * @error               Invalid callback, mode or missing client registration.
+ */
+native void UnhookEventClient(const char[] name, EventHook callback, EventHookMode mode=EventHookMode_Post);
+
+/**
  * Creates a game event to be fired later.
  *
  * The Handle should not be closed via CloseHandle().  It must be closed via 
@@ -221,6 +244,14 @@ native Event CreateEvent(const char[] name, bool force=false);
  * @error               Invalid or corrupt Handle.
  */
 native void FireEvent(Handle event, bool dontBroadcast=false);
+
+/**
+ * Dispatches an event created by the calling plugin on the local Black Mesa
+ * client only. Consumes the handle, even if Pre blocks the event.
+ *
+ * @error               Invalid or borrowed event handle, or no local client.
+ */
+native void FireEventClient(Handle event);
 
 /**
  * Cancels a previously created game event that has not been fired.
@@ -335,6 +366,8 @@ native void GetEventName(Handle event, char[] name, int maxlength);
  *
  * This has no effect on events Handles that are not from HookEvent
  * or HookEventEx callbacks.
+ *
+ * In a client hook, broadcasting is always disabled and writes are ignored.
  *
  * @param event         Handle to an event from an event hook.
  * @param dontBroadcast True to disable broadcasting, false otherwise.

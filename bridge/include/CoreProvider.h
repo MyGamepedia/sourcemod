@@ -103,7 +103,9 @@ public:
 	virtual bool IsInitialPluginLoad() = 0;
 	virtual bool IsEngineReady() = 0;
 	virtual bool IsMapRunning() = 0;
+	virtual bool IsClientMapRunning() = 0;
 	virtual int MaxClients() = 0;
+	virtual int MaxClientsClient() = 0;
 	virtual bool DescribePlayer(int entRef, const char **namep, const char **authp, int *useridp) = 0;
 	virtual void LogToGame(const char *message) = 0;
 	virtual void ConPrint(const char *message) = 0;

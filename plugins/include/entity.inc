@@ -102,6 +102,26 @@ native int GetMaxEntities();
 native int GetEntityCount();
 
 /**
+ * Returns the networked slot limit of the local Black Mesa client's entity list,
+ * or zero when the list is unavailable or has not been allocated.
+ */
+native int GetMaxEntitiesClient();
+
+/**
+ * Returns the number of networked entities known to the local client.
+ *
+ * @param includeNonNetworkable Also count entities marked FCAP_SAVE_NON_NETWORKABLE.
+ * @return                      Entity count, or zero without a client entity list.
+ */
+native int GetEntityCountClient(bool includeNonNetworkable = false);
+
+/**
+ * Returns the highest networked entity index in the local client's list,
+ * or -1 if the list is empty or unavailable.
+ */
+native int GetHighestEntityIndexClient();
+
+/**
  * Returns whether or not an entity is valid.  Returns false
  * if there is no matching CBaseEntity for this entity index.
  *

@@ -36,6 +36,9 @@
 #include "HalfLife2.h"
 
 #include <vstdlib/random.h>
+#if SOURCE_ENGINE == SE_BMS
+#include <cdll_int.h>
+#endif
 
 static cell_t SetRandomSeed(IPluginContext *pContext, const cell_t *params)
 {
@@ -206,6 +209,25 @@ static cell_t GetCurrentMap(IPluginContext *pContext, const cell_t *params)
 {
 	size_t bytes;
 	pContext->StringToLocalUTF8(params[1], params[2], STRING(gpGlobals->mapname), &bytes);
+	return bytes;
+}
+
+static cell_t GetCurrentMapClient(IPluginContext *pContext, const cell_t *params)
+{
+	if (params[2] <= 0)
+		return 0;
+
+	const char *name = "";
+#if SOURCE_ENGINE == SE_BMS
+	if (g_bClientInEnvironment && g_pEngineClient)
+	{
+		const char *level = g_pEngineClient->GetLevelNameShort();
+		if (level)
+			name = level;
+	}
+#endif
+	size_t bytes = 0;
+	pContext->StringToLocalUTF8(params[1], params[2], name, &bytes);
 	return bytes;
 }
 
@@ -609,6 +631,7 @@ REGISTER_NATIVES(halflifeNatives)
 {
 	{"CreateFakeClient",		CreateFakeClient},
 	{"GetCurrentMap",			GetCurrentMap},
+	{"GetCurrentMapClient",		GetCurrentMapClient},
 	{"GetEngineTime",			GetEngineTime},
 	{"GetGameDescription",		GetGameDescription},
 	{"GetGameFolderName",		GetGameFolderName},

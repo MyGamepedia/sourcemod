@@ -206,11 +206,47 @@ forward void OnPluginPauseChange(bool pause);
 forward void OnGameFrame();
 
 /**
+ * Frame stages reported by Black Mesa's IBaseClientDLL::FrameStageNotify.
+ */
+enum ClientFrameStage
+{
+	ClientFrame_Undefined = -1,
+	ClientFrame_Start,
+	ClientFrame_NetUpdateStart,
+	ClientFrame_NetUpdatePostDataUpdateStart,
+	ClientFrame_NetUpdatePostDataUpdateEnd,
+	ClientFrame_NetUpdateEnd,
+	ClientFrame_RenderStart,
+	ClientFrame_RenderEnd
+};
+
+/**
+ * Called after the local client processes a frame stage while loading or
+ * running a map. A frame can contain multiple network updates.
+ */
+forward void OnFrameStageNotifyClient(ClientFrameStage stage);
+
+/**
+ * Called once per rendered client frame after ClientFrame_RenderStart on a
+ * running map, including remote connections. No local server is required.
+ */
+forward void OnGameFrameClient();
+
+/**
  * Called when the map starts loading.
  *
  * @param mapName Name of the map
  */
 forward void OnMapInit(const char[] mapName);
+
+/**
+ * Called before the local client initializes entities for a new map.
+ * Only fired when the client begins loading, including on remote connections.
+ * This does not open the server entity lump for writing.
+ *
+ * @param mapName       Map name supplied to IBaseClientDLL::LevelInitPreEntity.
+ */
+forward void OnMapInitClient(const char[] mapName);
 
 /**
  * Called when the map is loaded.
@@ -220,9 +256,21 @@ forward void OnMapInit(const char[] mapName);
 forward void OnMapStart();
 
 /**
+ * Called after the local client finishes initializing map entities.
+ * Also called for a plugin loaded while the client map is running.
+ */
+forward void OnMapStartClient();
+
+/**
  * Called right before a map ends.
  */
 forward void OnMapEnd();
+
+/**
+ * Called before the local client shuts down its current map.
+ * Client map forwards do not run on a dedicated server.
+ */
+forward void OnMapEndClient();
 
 /**
  * Called after the applicable server/startup config chain and all plugin

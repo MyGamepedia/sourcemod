@@ -66,6 +66,7 @@ CPlugin::CPlugin(const char *file)
    m_LibraryMissing(false),
    m_pContext(nullptr),
    m_MaxClientsVar(nullptr),
+   m_MaxClientsClientVar(nullptr),
    m_bGotAllLoaded(false),
    m_bGotEngineReady(false),
    m_FileVersion(0),
@@ -155,6 +156,7 @@ void CPlugin::FinishEviction()
 	m_pPhrases = nullptr;
 	m_pContext = nullptr;
 	m_MaxClientsVar = nullptr;
+	m_MaxClientsClientVar = nullptr;
 	m_Props.clear();
 	m_configs.clear();
 	m_Libraries.clear();
@@ -333,6 +335,13 @@ bool CPlugin::ReadInfo()
 	else
 		m_MaxClientsVar = nullptr;
 
+	m_MaxClientsClientVar = nullptr;
+	if (base->FindPubvarByName("MaxClientsClient", &idx) == SP_ERROR_NONE)
+	{
+		base->GetPubvarByIndex(idx, &m_MaxClientsClientVar);
+		SyncMaxClientsClient(bridge->MaxClientsClient());
+	}
+
 	if (base->FindPubvarByName("Address_PointerSize", &idx) == SP_ERROR_NONE) {
 		sp_pubvar_t* var = nullptr;
 		if (base->GetPubvarByIndex(idx, &var) == SP_ERROR_NONE && var) {
@@ -341,6 +350,12 @@ bool CPlugin::ReadInfo()
 	}
 
 	return true;
+}
+
+void CPlugin::SyncMaxClientsClient(int max_clients)
+{
+	if (m_MaxClientsClientVar)
+		*m_MaxClientsClientVar->offs = max_clients;
 }
 
 void CPlugin::SyncMaxClients(int max_clients)
@@ -362,6 +377,7 @@ bool CPlugin::OnPluginStart()
 	m_status = Plugin_Running;
 
 	SyncMaxClients(playerhelpers->GetMaxClients());
+	SyncMaxClientsClient(bridge->MaxClientsClient());
 
 	cell_t result;
 	IPluginFunction *pFunction = m_pRuntime->GetFunctionByName("OnPluginStart");
@@ -422,6 +438,14 @@ void CPlugin::Call_OnAllPluginsLoaded()
 	if (bridge->IsMapRunning())
 	{
 		if ((pFunction = m_pRuntime->GetFunctionByName("OnMapStart")) != NULL)
+		{
+			pFunction->Execute(NULL);
+		}
+	}
+
+	if (bridge->IsClientMapRunning())
+	{
+		if ((pFunction = m_pRuntime->GetFunctionByName("OnMapStartClient")) != NULL)
 		{
 			pFunction->Execute(NULL);
 		}
@@ -2291,6 +2315,12 @@ SMPlugin *CPluginManager::FindPluginByConsoleArg(const char *arg)
 void CPluginManager::OnSourceModMaxPlayersChanged(int newvalue)
 {
 	SyncMaxClients(newvalue);
+}
+
+void CPluginManager::SyncMaxClientsClient(int max_clients)
+{
+	for (PluginIter iter(m_plugins); !iter.done(); iter.next())
+		(*iter)->SyncMaxClientsClient(max_clients);
 }
 
 void CPluginManager::SyncMaxClients(int max_clients)

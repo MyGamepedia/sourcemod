@@ -200,6 +200,7 @@ public:
 	}
 	void LibraryActions(LibraryAction action);
 	void SyncMaxClients(int max_clients);
+	void SyncMaxClientsClient(int max_clients);
 
 	// Returns true if the plugin's underlying file structure has a newer
 	// modification time than either when it was first instantiated or
@@ -274,6 +275,7 @@ private:
 	std::unique_ptr<CPhraseCollection> m_pPhrases;
 	IPluginContext *m_pContext;
 	sp_pubvar_t *m_MaxClientsVar;
+	sp_pubvar_t *m_MaxClientsClientVar;
 	StringHashMap<void *> m_Props;
 	CVector<AutoConfig *> m_configs;
 	List<String> m_Libraries;
@@ -426,6 +428,7 @@ public:
 	void UnloadAll();
 
 	void SyncMaxClients(int max_clients);
+	void SyncMaxClientsClient(int max_clients) override;
 
 	void ListPluginsToClient(CPlayer *player, const CCommand &args);
 

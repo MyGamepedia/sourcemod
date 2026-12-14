@@ -74,6 +74,15 @@ extern SourceMod_Core g_SourceMod_Core;
 extern IVEngineServer *engine;
 extern bool g_bIsDedicatedServer;
 #if SOURCE_ENGINE == SE_BMS
+class IVEngineClient;
+class IBaseClientDLL;
+class CGlobalVarsBase;
+class IClientEntityList;
+extern CGlobalVarsBase *g_pClientGlobals;
+extern IClientEntityList *g_pClientEntityList;
+extern IBaseClientDLL *g_pClientDLL;
+extern bool g_bClientInEnvironment;
+extern IVEngineClient *g_pEngineClient;
 extern IServer *g_pIServer;
 #endif
 extern IServerGameDLL *gamedll;

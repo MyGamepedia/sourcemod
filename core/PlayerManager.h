@@ -241,6 +241,7 @@ public:
 	unsigned int GetReplyTo();
 	unsigned int SetReplyTo(unsigned int reply);
 	void MaxPlayersChanged(int newvalue = -1);
+	void MaxPlayersChangedClient(int newvalue);
 	inline bool InClientCommandKeyValuesHook()
 	{
 		return m_bInCCKVHook;

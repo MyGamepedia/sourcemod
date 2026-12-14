@@ -41,7 +41,7 @@
 #include <IAdminSystem.h>
 
 #define SMINTERFACE_PLAYERMANAGER_NAME		"IPlayerManager"
-#define SMINTERFACE_PLAYERMANAGER_VERSION	22
+#define SMINTERFACE_PLAYERMANAGER_VERSION	23
 
 struct edict_t;
 class IPlayerInfo;
@@ -436,6 +436,17 @@ namespace SourceMod
 		* @param client			Client index.
 		*/
 		virtual void OnClientSettingsChanged(int client)
+		{
+		}
+
+		/**
+		 * @brief Called after the local Black Mesa client's player limit changes.
+		 * Includes remote connections. MaxClientsClient is already synchronized.
+		 * Available to listeners reporting version 23 or newer.
+		 *
+		 * @param newvalue      New value of the client's global maxClients field.
+		 */
+		virtual void OnMaxPlayersChangedClient(int newvalue)
 		{
 		}
 	};

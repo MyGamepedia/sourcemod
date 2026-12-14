@@ -222,6 +222,64 @@ native int GetGameTickCount();
 native float GetGameFrameTime();
 
 /**
+ * Returns the local client's frame-based real time in seconds. The client global
+ * accessors return zero when Black Mesa's client globals are unavailable.
+ */
+native float GetRealTimeClient();
+
+/**
+ * Returns the local client's absolute frame counter.
+ */
+native int GetFrameCountClient();
+
+/**
+ * Returns the local client's absolute frame duration in seconds.
+ */
+native float GetAbsoluteFrameTimeClient();
+
+/**
+ * Returns client curtime in seconds. It depends on the current stage of packet
+ * processing, prediction or rendering.
+ */
+native float GetGameTimeClient();
+
+/**
+ * Returns the local client's tick count at the current stage of the frame.
+ */
+native int GetGameTickCountClient();
+
+/**
+ * Returns the local client's current frame time in seconds.
+ */
+native float GetGameFrameTimeClient();
+
+/**
+ * Returns the elapsed fraction of the client's next tick, in units of ticks.
+ */
+native float GetInterpolationAmountClient();
+
+/**
+ * Returns the engine's simTicksThisFrame value for the local client.
+ */
+native int GetSimTicksThisFrameClient();
+
+/**
+ * Returns the network protocol reported by the local client's globals.
+ */
+native int GetNetworkProtocolClient();
+
+/**
+ * Calculates the base tick used to encode an entity's simulation and animation
+ * timestamps using the local client's network timing parameters.
+ *
+ * @param tick          Tick to encode.
+ * @param entity        Entity index.
+ * @return              Base tick, or zero when client globals are unavailable.
+ * @error               Negative tick or entity index.
+ */
+native int GetNetworkBaseClient(int tick, int entity);
+
+/**
  * Returns the game description from the mod.
  *
  * @param buffer        Buffer to store the description.
@@ -249,6 +307,15 @@ native int GetGameFolderName(char[] buffer, int maxlength);
  * @return              Number of bytes written (UTF-8 safe).
  */
 native int GetCurrentMap(char[] buffer, int maxlength);
+
+/**
+ * Returns the local client's short map name from IVEngineClient::GetLevelNameShort().
+ *
+ * @param buffer        Buffer to store the name, empty if no client map is available.
+ * @param maxlength     Maximum length of buffer.
+ * @return              Number of bytes written (UTF-8 safe), or 0 if unavailable.
+ */
+native int GetCurrentMapClient(char[] buffer, int maxlength);
 
 /**
  * Precaches a given model.

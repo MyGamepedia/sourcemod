@@ -36,6 +36,28 @@
 #include "ChatTriggers.h"
 #include <inetchannel.h>
 #include <iclient.h>
+#include "logic_bridge.h"
+#include <bridge/include/ILogger.h>
+#if SOURCE_ENGINE == SE_BMS
+#include <cdll_int.h>
+#endif
+
+static cell_t sm_GetLocalPlayerClient(IPluginContext *pCtx, const cell_t *params)
+{
+#if SOURCE_ENGINE == SE_BMS
+	// The interface is stable, but the local slot can change on reconnect.
+	if (g_bClientInEnvironment && g_pEngineClient)
+		return g_pEngineClient->GetLocalPlayer();
+#endif
+
+	static bool warned = false;
+	if (!warned)
+	{
+		warned = true;
+		logger->LogMessage("[SM] Warning: GetLocalPlayerClient: Not available client in environment.");
+	}
+	return -1;
+}
 
 static cell_t sm_GetMaxHumanPlayers(IPluginContext *pCtx, const cell_t *params)
 {
@@ -383,6 +405,7 @@ static cell_t RunAdminCacheChecks(IPluginContext *pContext, const cell_t *params
 REGISTER_NATIVES(playernatives)
 {
 	{"GetMaxHumanPlayers",		sm_GetMaxHumanPlayers},
+	{"GetLocalPlayerClient",	sm_GetLocalPlayerClient},
 	{"GetClientTime",			GetTimeConnected},
 	{"GetClientDataRate",		GetDataRate},
 	{"IsClientTimingOut",		IsTimingOut},

@@ -30,336 +30,337 @@
  */
 
 #include "EventManager.h"
-#include "sm_stringutil.h"
+#if SOURCE_ENGINE == SE_BMS
+#include "ClientPlayerManager.h"
+#endif
 #include "PlayerManager.h"
-
 #include "logic_bridge.h"
+#include <bridge/include/ILogger.h>
 #include <bridge/include/IScriptManager.h>
+#include <vector>
 
 EventManager g_EventManager;
 
 SH_DECL_HOOK2(IGameEventManager2, FireEvent, SH_NOATTRIB, 0, bool, IGameEvent *, bool);
+#if SOURCE_ENGINE == SE_BMS
+SH_DECL_HOOK1(IGameEventManager2, FireEventClientSide, SH_NOATTRIB, 0, bool, IGameEvent *);
+SH_DECL_HOOK1(IGameEventManager2, LoadEventsFromFile, SH_NOATTRIB, 0, int, const char *);
+#endif
 
-const ParamType GAMEEVENT_PARAMS[] = {Param_Cell, Param_String, Param_Cell};
-typedef List<EventHook *> EventHookList;
+static const ParamType GAMEEVENT_PARAMS[] = {Param_Cell, Param_String, Param_Cell};
 
 class EventForwardFilter : public IForwardFilter
 {
-	EventInfo *pEventInfo;
 public:
-	EventForwardFilter(EventInfo *pEventInfo) : pEventInfo(pEventInfo)
+	explicit EventForwardFilter(EventInfo &info) : info_(info) {}
+
+	void Preprocess(IPluginFunction *fun, sp::CallArgs &args) override
 	{
+		args.argv[2].u.value = info_.bDontBroadcast;
 	}
 
-	void Preprocess(IPluginFunction *fun, FwdParamInfo *params)
-	{
-		params[2].val = pEventInfo->bDontBroadcast ? 1 : 0;
-	}
+private:
+	EventInfo &info_;
 };
 
-EventManager::EventManager() : m_EventType(0)
+struct EventRegistration
 {
-}
+	IPlugin *plugin;
+	IPluginFunction *function;
+	EventHookMode mode;
+	bool pending;
+};
 
-EventManager::~EventManager()
+// The engine keys listeners by pointer and remembers their side. One stable
+// listener per (side, name) also lets RemoveListener drop just that subscription.
+struct EventHook : public IGameEventListener2
 {
-	/* Free memory used by EventInfo structs if any */
-	CStack<EventInfo *>::iterator iter;
-	for (iter = m_FreeEvents.begin(); iter != m_FreeEvents.end(); iter++)
+	EventHook(const char *name, EventSide side) : name(name), side(side) {}
+
+	~EventHook()
 	{
-		delete (*iter);
+		if (pre)
+			forwardsys->ReleaseForward(pre);
+		if (post)
+			forwardsys->ReleaseForward(post);
 	}
 
-	m_FreeEvents.popall();
-}
+	void FireGameEvent(IGameEvent *) override
+	{
+		// SourceHook dispatches the forwards around the entire listener loop.
+	}
+#if SOURCE_ENGINE >= SE_LEFT4DEAD
+	int GetEventDebugID() override { return EVENT_DEBUG_ID_INIT; }
+#endif
+
+	bool Listen()
+	{
+		return gameevents->FindListener(this, name.c_str())
+		    || gameevents->AddListener(this, name.c_str(), side == EventSide::Server);
+	}
+
+	IChangeableForward *&Forward(EventHookMode mode)
+	{
+		return mode == EventHookMode_Pre ? pre : post;
+	}
+
+	bool Add(IPluginFunction *function, EventHookMode mode)
+	{
+		auto &forward = Forward(mode);
+		if (!forward)
+		{
+			ExecType type = mode == EventHookMode_Pre ? ET_Hook : ET_Ignore;
+			forward = forwardsys->CreateForwardEx(nullptr, type, 3, GAMEEVENT_PARAMS);
+		}
+		if (!forward || (!active && !forward->AddFunction(function)))
+			return false;
+
+		// Do not extend a running forward or deliver a late Post without its copy.
+		IPlugin *plugin = scripts->FindPluginByContext(function->GetParentContext());
+		registrations.push_back({plugin, function, mode, active != 0});
+		if (active)
+			hasPending = true;
+		else if (mode == EventHookMode_Post)
+			copies++;
+		return true;
+	}
+
+	void ActivatePending()
+	{
+		if (!hasPending)
+			return;
+		for (auto &entry : registrations)
+		{
+			if (!entry.pending)
+				continue;
+			Forward(entry.mode)->AddFunction(entry.function);
+			entry.pending = false;
+			if (entry.mode == EventHookMode_Post)
+				copies++;
+		}
+		hasPending = false;
+	}
+
+	// ForwardSys may already have removed a plugin's callbacks on unload.
+	void Remove(size_t index)
+	{
+		const auto &entry = registrations[index];
+		if (!entry.pending)
+		{
+			Forward(entry.mode)->RemoveFunction(entry.function);
+			if (entry.mode == EventHookMode_Post)
+				copies--;
+		}
+		registrations.erase(registrations.begin() + index);
+	}
+
+	static bool matches(const char *key, const EventHook *hook)
+	{
+		return strcmp(key, hook->name.c_str()) == 0;
+	}
+	static uint32_t hash(const detail::CharsAndLength &key) { return key.hash(); }
+
+	std::string name;
+	EventSide side;
+	std::vector<EventRegistration> registrations;
+	IChangeableForward *pre = nullptr;
+	IChangeableForward *post = nullptr;
+	unsigned int copies = 0;
+	unsigned int active = 0;
+	bool hasPending = false;
+};
 
 void EventManager::OnSourceModAllInitialized()
 {
-	/* Add a hook for IGameEventManager2::FireEvent() */
 	SH_ADD_HOOK(IGameEventManager2, FireEvent, gameevents, SH_MEMBER(this, &EventManager::OnFireEvent), false);
 	SH_ADD_HOOK(IGameEventManager2, FireEvent, gameevents, SH_MEMBER(this, &EventManager::OnFireEvent_Post), true);
+#if SOURCE_ENGINE == SE_BMS
+	SH_ADD_HOOK(IGameEventManager2, LoadEventsFromFile, gameevents, SH_MEMBER(this, &EventManager::OnLoadEventsFromFile_Post), true);
+	if (g_bClientInEnvironment)
+	{
+		m_ClientPreId = SH_ADD_HOOK(IGameEventManager2, FireEventClientSide, gameevents,
+		                            SH_MEMBER(this, &EventManager::OnFireEventClient), false);
+		m_ClientPostId = SH_ADD_HOOK(IGameEventManager2, FireEventClientSide, gameevents,
+		                             SH_MEMBER(this, &EventManager::OnFireEventClient_Post), true);
+		if (!HasClientEvents())
+		{
+			if (m_ClientPreId)
+				SH_REMOVE_HOOK_ID(m_ClientPreId);
+			if (m_ClientPostId)
+				SH_REMOVE_HOOK_ID(m_ClientPostId);
+			m_ClientPreId = m_ClientPostId = 0;
+			logger->LogError("[SM] Failed to hook IGameEventManager2::FireEventClientSide");
+		}
+	}
+#endif
+	scripts->AddPluginsListener(this);
 
 	HandleAccess sec;
-
-	/* Handle access security for 'GameEvent' handle type */
 	sec.access[HandleAccess_Read] = 0;
 	sec.access[HandleAccess_Delete] = HANDLE_RESTRICT_IDENTITY | HANDLE_RESTRICT_OWNER;
 	sec.access[HandleAccess_Clone] = HANDLE_RESTRICT_IDENTITY | HANDLE_RESTRICT_OWNER;
-
-	/* Create the 'GameEvent' handle type */
-	m_EventType = handlesys->CreateType("GameEvent", this, 0, NULL, &sec, g_pCoreIdent, NULL);
+	m_EventType = handlesys->CreateType("GameEvent", this, 0, nullptr, &sec, g_pCoreIdent, nullptr);
 }
 
 void EventManager::OnSourceModShutdown()
 {
-	/* Remove hook for IGameEventManager2::FireEvent() */
+	scripts->RemovePluginsListener(this);
 	SH_REMOVE_HOOK(IGameEventManager2, FireEvent, gameevents, SH_MEMBER(this, &EventManager::OnFireEvent), false);
 	SH_REMOVE_HOOK(IGameEventManager2, FireEvent, gameevents, SH_MEMBER(this, &EventManager::OnFireEvent_Post), true);
-
-	/* Remove the 'GameEvent' handle type */
+#if SOURCE_ENGINE == SE_BMS
+	SH_REMOVE_HOOK(IGameEventManager2, LoadEventsFromFile, gameevents, SH_MEMBER(this, &EventManager::OnLoadEventsFromFile_Post), true);
+	if (HasClientEvents())
+	{
+		SH_REMOVE_HOOK_ID(m_ClientPreId);
+		SH_REMOVE_HOOK_ID(m_ClientPostId);
+		m_ClientPreId = m_ClientPostId = 0;
+	}
+#endif
+	for (auto *map : {&m_ServerHooks, &m_ClientHooks})
+	{
+		for (auto it = map->iter(); !it.empty(); it.next())
+		{
+			gameevents->RemoveListener(*it);
+			delete *it;
+		}
+		map->clear();
+	}
 	handlesys->RemoveType(m_EventType, g_pCoreIdent);
-
-	/* Remove ourselves as listener for events */
-	gameevents->RemoveListener(this);
 }
 
-void EventManager::OnHandleDestroy(HandleType_t type, void *object)
+void EventManager::RestoreListeners()
 {
-	EventInfo *pInfo = static_cast<EventInfo *>(object);
-
-	/* Should only free event when created by a plugin */
-	if (pInfo->pOwner)
+	// Reset() discards registrations. Descriptors may return over multiple loads.
+#if SOURCE_ENGINE == SE_BMS
+	ClientPlayers::RestoreListeners();
+#endif
+	for (auto *map : {&m_ServerHooks, &m_ClientHooks})
 	{
-		/* Free IGameEvent */
-		gameevents->FreeEvent(pInfo->pEvent);
-
-		/* Add EventInfo struct to free event stack */
-		m_FreeEvents.push(pInfo);
+		for (auto it = map->iter(); !it.empty(); it.next())
+			(*it)->Listen();
 	}
+}
+
+void EventManager::OnSourceModLevelChange(const char *)
+{
+	RestoreListeners();
+}
+
+void EventManager::RemoveHook(EventHook *hook)
+{
+	Hooks(hook->side).remove(hook->name.c_str());
+	gameevents->RemoveListener(hook);
+	delete hook;
 }
 
 void EventManager::OnPluginUnloaded(IPlugin *plugin)
 {
-	EventHookList *pHookList;
-	EventHookList::iterator iter;
-	EventHook *pHook;
-
-	// If plugin has an event hook list...
-	if (plugin->GetProperty("EventHooks", reinterpret_cast<void **>(&pHookList), true))
+	std::vector<EventHook *> unused;
+	for (auto *map : {&m_ServerHooks, &m_ClientHooks})
 	{
-		for (iter = pHookList->begin(); iter != pHookList->end(); iter++)
+		for (auto it = map->iter(); !it.empty(); it.next())
 		{
-			pHook = (*iter);
-
-			if (--pHook->refCount == 0)
+			auto *hook = *it;
+			for (size_t i = hook->registrations.size(); i > 0; --i)
 			{
-				if (pHook->pPreHook)
-				{
-					forwardsys->ReleaseForward(pHook->pPreHook);
-				}
-
-				if (pHook->pPostHook)
-				{
-					forwardsys->ReleaseForward(pHook->pPostHook);
-				}
-
-				delete pHook;
+				if (hook->registrations[i - 1].plugin == plugin)
+					hook->Remove(i - 1);
 			}
+			if (!hook->active && hook->registrations.empty())
+				unused.push_back(hook);
 		}
-
-		delete pHookList;
 	}
+	for (auto *hook : unused)
+		RemoveHook(hook);
 }
 
-/* IGameEventListener2::FireGameEvent */
-void EventManager::FireGameEvent(IGameEvent *pEvent)
+EventHookError EventManager::HookEvent(const char *name, IPluginFunction *function, EventHookMode mode, EventSide side)
 {
-	/* Not going to do anything here.
-	   Just need to add ourselves as a listener to make our hook on IGameEventManager2::FireEvent work */
-}
+	if (side == EventSide::Client && !HasClientEvents())
+		return EventHookErr_InvalidEvent;
 
-#if SOURCE_ENGINE >= SE_LEFT4DEAD
-int EventManager::GetEventDebugID()
-{
-	return EVENT_DEBUG_ID_INIT;
-}
-#endif
-
-EventHookError EventManager::HookEvent(const char *name, IPluginFunction *pFunction, EventHookMode mode)
-{
-	EventHook *pHook;
-
-	/* If we aren't listening to this event... */
-	if (!gameevents->FindListener(this, name))
+	auto &map = Hooks(side);
+	EventHook *hook;
+	if (!map.retrieve(name, &hook))
 	{
-		/* Then add ourselves */
-		if (!gameevents->AddListener(this, name, true))
+		hook = new EventHook(name, side);
+		if (!hook->Listen())
 		{
-			/* If event doesn't exist... */
+			delete hook;
 			return EventHookErr_InvalidEvent;
 		}
+		map.insert(name, hook);
+	}
+	else if (!hook->Listen())
+	{
+		return EventHookErr_InvalidEvent;
 	}
 
-	/* If a hook structure does not exist... */
-	if (!m_EventHooks.retrieve(name, &pHook))
+	if (!hook->Add(function, mode))
 	{
-		EventHookList *pHookList;
-		IPlugin *plugin = scripts->FindPluginByContext(pFunction->GetParentContext());
-
-		/* Check plugin for an existing EventHook list */
-		if (!plugin->GetProperty("EventHooks", (void **)&pHookList))
-		{
-			pHookList = new EventHookList();
-			plugin->SetProperty("EventHooks", pHookList);
-		}
-
-		/* Create new GameEventHook structure */
-		pHook = new EventHook();
-
-		if (mode == EventHookMode_Pre)
-		{
-			/* Create forward for a pre hook */
-			pHook->pPreHook = forwardsys->CreateForwardEx(NULL, ET_Hook, 3, GAMEEVENT_PARAMS);
-			/* Add to forward list */
-			pHook->pPreHook->AddFunction(pFunction);
-		} else {
-			/* Create forward for a post hook */
-			pHook->pPostHook = forwardsys->CreateForwardEx(NULL, ET_Ignore, 3, GAMEEVENT_PARAMS);
-			/* Should we copy data from a pre hook to the post hook? */
-			pHook->postCopy = (mode == EventHookMode_Post);
-			/* Add to forward list */
-			pHook->pPostHook->AddFunction(pFunction);
-		}
-
-		/* Cache the name for post hooks */
-		pHook->name = name;
-
-		/* Increase reference count */
-		pHook->refCount++;
-
-		/* Add hook structure to hook lists */
-		pHookList->push_back(pHook);
-		m_EventHooks.insert(name, pHook);
-
-		return EventHookErr_Okay;
-	}
-
-	/* Hook structure already exists at this point */
-
-	if (mode == EventHookMode_Pre)
-	{
-		/* Create pre hook forward if necessary */
-		if (!pHook->pPreHook)
-		{
-			pHook->pPreHook = forwardsys->CreateForwardEx(NULL, ET_Event, 3, GAMEEVENT_PARAMS);
-		}
-
-		/* Add plugin function to forward list */
-		pHook->pPreHook->AddFunction(pFunction);
-	} else {
-		/* Create post hook forward if necessary */
-		if (!pHook->pPostHook)
-		{
-			pHook->pPostHook = forwardsys->CreateForwardEx(NULL, ET_Ignore, 3, GAMEEVENT_PARAMS);
-		}
-
-		/* If postCopy is false, then we may want to set it to true */
-		if (!pHook->postCopy)
-		{
-			pHook->postCopy = (mode == EventHookMode_Post);
-		}
-
-		/* Add plugin function to forward list */
-		pHook->pPostHook->AddFunction(pFunction);
-	}
-
-	/* Increase reference count */
-	pHook->refCount++;
-
-	return EventHookErr_Okay;
-}
-
-EventHookError EventManager::UnhookEvent(const char *name, IPluginFunction *pFunction, EventHookMode mode)
-{
-	EventHook *pHook;
-	IChangeableForward **pEventForward;
-
-	/* If hook does not exist at all */
-	if (!m_EventHooks.retrieve(name, &pHook))
-	{
-		return EventHookErr_NotActive;
-	}
-
-	/* One forward to rule them all */
-	if (mode == EventHookMode_Pre)
-	{
-		pEventForward = &pHook->pPreHook;
-	} else {
-		pEventForward = &pHook->pPostHook;
-	}
-
-	/* Remove function from forward's list */
-	if (*pEventForward == NULL || !(*pEventForward)->RemoveFunction(pFunction))
-	{
+		if (!hook->active && hook->registrations.empty())
+			RemoveHook(hook);
 		return EventHookErr_InvalidCallback;
 	}
-
-	/* If forward's list contains 0 functions now, free it */
-	if ((*pEventForward)->GetFunctionCount() == 0)
-	{
-		forwardsys->ReleaseForward(*pEventForward);
-		*pEventForward = NULL;
-	}
-
-	/* Decrement reference count */
-	if (--pHook->refCount == 0)
-	{
-		/* If reference count is now 0, free hook structure */
-
-		EventHookList *pHookList;
-		IPlugin *plugin = scripts->FindPluginByContext(pFunction->GetParentContext());
-
-		/* Get plugin's event hook list */
-		if (!plugin->GetProperty("EventHooks", (void**)&pHookList))
-		{
-			return EventHookErr_NotActive;
-		}
-
-		/* Make sure the event was actually being hooked */
-		if (pHookList->find(pHook) == pHookList->end())
-		{
-			return EventHookErr_NotActive;
-		}
-
-		/* Remove current structure from plugin's list */
-		pHookList->remove(pHook);
-
-		/* Delete entry in trie */
-		m_EventHooks.remove(name);
-
-		/* And finally free structure memory */
-		delete pHook;
-	}
-
 	return EventHookErr_Okay;
 }
 
-EventInfo *EventManager::CreateEvent(IPluginContext *pContext, const char *name, bool force)
+EventHookError EventManager::UnhookEvent(const char *name, IPluginFunction *function, EventHookMode mode, EventSide side)
 {
-	EventInfo *pInfo;
-	IGameEvent *pEvent = gameevents->CreateEvent(name, force);
+	EventHook *hook;
+	if (!Hooks(side).retrieve(name, &hook))
+		return EventHookErr_NotActive;
 
-	if (pEvent)
+	for (size_t i = 0; i < hook->registrations.size(); ++i)
 	{
-		if (m_FreeEvents.empty())
-		{
-			pInfo = new EventInfo();
-		} else {
-			pInfo = m_FreeEvents.front();
-			m_FreeEvents.pop();
-		}
+		const auto &entry = hook->registrations[i];
+		if (entry.function != function || entry.mode != mode)
+			continue;
 
-
-		pInfo->pEvent = pEvent;
-		pInfo->pOwner = pContext->GetIdentity();
-		pInfo->bDontBroadcast = false;
-
-		return pInfo;
+		hook->Remove(i);
+		if (!hook->active && hook->registrations.empty())
+			RemoveHook(hook);
+		return EventHookErr_Okay;
 	}
-
-	return NULL;
+	return EventHookErr_InvalidCallback;
 }
 
-void EventManager::FireEvent(EventInfo *pInfo, bool bDontBroadcast)
+Handle_t EventManager::CreateEvent(IPluginContext *context, const char *name, bool force)
 {
-	/* Actually fire event now */
-	gameevents->FireEvent(pInfo->pEvent, bDontBroadcast);
+	IGameEvent *event = gameevents->CreateEvent(name, force);
+	if (!event)
+		return BAD_HANDLE;
 
-	/* IGameEvent is free at this point, so no one owns this */
-	pInfo->pOwner = NULL;
+	auto *info = new EventInfo(event, context->GetIdentity(), EventSide::Server, false);
+	Handle_t handle = handlesys->CreateHandle(m_EventType, info, info->pOwner, g_pCoreIdent, nullptr);
+	if (handle == BAD_HANDLE)
+		OnHandleDestroy(m_EventType, info);
+	return handle;
+}
 
-	/* Add EventInfo struct to free event stack */
-	m_FreeEvents.push(pInfo);
+void EventManager::OnHandleDestroy(HandleType_t type, void *object)
+{
+	auto *info = static_cast<EventInfo *>(object);
+	// Callback handles refer to stack data. Created handles own an event until
+	// Fire transfers it to the engine, or Cancel/plugin unload destroys it.
+	if (info->pOwner)
+	{
+		if (info->pEvent)
+			gameevents->FreeEvent(info->pEvent);
+		delete info;
+	}
+}
+
+void EventManager::FireEvent(IGameEvent *event, EventSide side, bool dontBroadcast)
+{
+#if SOURCE_ENGINE == SE_BMS
+	if (side == EventSide::Client)
+	{
+		gameevents->FireEventClientSide(event);
+		return;
+	}
+#endif
+	gameevents->FireEvent(event, dontBroadcast);
 }
 
 void EventManager::FireEventToClient(EventInfo *pInfo, IClient *pClient)
@@ -369,148 +370,134 @@ void EventManager::FireEventToClient(EventInfo *pInfo, IClient *pClient)
 	pGameClient->FireGameEvent(pInfo->pEvent);
 }
 
-void EventManager::CancelCreatedEvent(EventInfo *pInfo)
+bool EventManager::BeginEvent(IGameEvent *event, EventSide side, bool &dontBroadcast)
 {
-	/* Free event from IGameEventManager2 */
-	gameevents->FreeEvent(pInfo->pEvent);
+	EventHook *hook = nullptr;
+	Hooks(side).retrieve(event->GetName(), &hook);
+	m_EventStack.push({hook, nullptr});
+	if (!hook)
+		return true;
 
-	/* IGameEvent is free at this point, so no one owns this */
-	pInfo->pOwner = NULL;
+	hook->active++;
+	cell_t result = Pl_Continue;
+	if (hook->pre && hook->pre->GetFunctionCount())
+	{
+		EventInfo info(event, nullptr, side, dontBroadcast);
+		Handle_t handle = handlesys->CreateHandle(m_EventType, &info, nullptr, g_pCoreIdent, nullptr);
+		if (handle != BAD_HANDLE)
+		{
+			EventForwardFilter filter(info);
+			hook->pre->PushCell(handle);
+			hook->pre->PushString(hook->name.c_str());
+			hook->pre->PushCell(dontBroadcast);
+			hook->pre->Execute(&result, &filter);
+			dontBroadcast = info.bDontBroadcast;
 
-	/* Add EventInfo struct to free event stack */
-	m_FreeEvents.push(pInfo);
+			HandleSecurity sec(nullptr, g_pCoreIdent);
+			handlesys->FreeHandle(handle, &sec);
+		}
+	}
+
+	// Both the engine and a blocked Pre consume the original. Only this frame
+	// owns the Post snapshot, even if a listener unsubscribes during dispatch.
+	if (hook->copies)
+	{
+		auto *copy = gameevents->DuplicateEvent(event);
+		m_EventStack.front().copy = copy;
+		if (!copy)
+			logger->LogError("[SM] Could not duplicate event '%s' for Post", hook->name.c_str());
+	}
+	if (result >= Pl_Handled)
+	{
+		gameevents->FreeEvent(event);
+		return false;
+	}
+	return true;
 }
 
-/* IGameEventManager2::FireEvent hook */
-bool EventManager::OnFireEvent(IGameEvent *pEvent, bool bDontBroadcast)
+void EventManager::EndEvent(bool dontBroadcast)
 {
-	EventHook *pHook;
-	IChangeableForward *pForward;
-	const char *name;
-	cell_t res = Pl_Continue;
-	bool broadcast = bDontBroadcast;
-
-	/* The engine accepts NULL without crashing, so to prevent a crash in SM we ignore these */
-	if (!pEvent)
-	{
-		RETURN_META_VALUE(MRES_IGNORED, false);
-	}
-
-	name = pEvent->GetName();
-	
-	if (m_EventHooks.retrieve(name, &pHook))
-	{
-		/* Push the event onto the event stack.  The reference count is increased to make sure 
-		 * the structure is not garbage collected in between now and the post hook.
-		 */
-		pHook->refCount++;
-		m_EventStack.push(pHook);
-
-		pForward = pHook->pPreHook;
-
-		if (pForward)
-		{
-			EventInfo info(pEvent, NULL);
-			HandleSecurity sec(NULL, g_pCoreIdent);
-			Handle_t hndl = handlesys->CreateHandle(m_EventType, &info, NULL, g_pCoreIdent, NULL);
-
-			info.bDontBroadcast = bDontBroadcast;
-
-			EventForwardFilter filter(&info);
-
-			pForward->PushCell(hndl);
-			pForward->PushString(name);
-			pForward->PushCell(bDontBroadcast);
-			pForward->Execute(&res, &filter);
-
-			broadcast = info.bDontBroadcast;
-
-			handlesys->FreeHandle(hndl, &sec);
-		}
-
-		if (pHook->postCopy)
-		{
-			m_EventCopies.push(gameevents->DuplicateEvent(pEvent));
-		}
-
-		if (res >= Pl_Handled)
-		{
-			gameevents->FreeEvent(pEvent);
-			RETURN_META_VALUE(MRES_SUPERCEDE, false);
-		}
-	}
-	else
-	{
-		m_EventStack.push(NULL);
-	}
-
-	if (broadcast != bDontBroadcast)
-		RETURN_META_VALUE_NEWPARAMS(MRES_IGNORED, true, &IGameEventManager2::FireEvent, (pEvent, broadcast));
-
-	RETURN_META_VALUE(MRES_IGNORED, true);
-}
-
-/* IGameEventManager2::FireEvent post hook */
-bool EventManager::OnFireEvent_Post(IGameEvent *pEvent, bool bDontBroadcast)
-{
-	EventHook *pHook;
-	EventInfo info;
-	IChangeableForward *pForward;
-	Handle_t hndl = 0;
-
-	/* The engine accepts NULL without crashing, so to prevent a crash in SM we ignore these */
-	if (!pEvent)
-	{
-		RETURN_META_VALUE(MRES_IGNORED, false);
-	}
-
-	pHook = m_EventStack.front();
-
-	if (pHook != NULL)
-	{
-		pForward = pHook->pPostHook;
-
-		if (pForward)
-		{
-			if (pHook->postCopy)
-			{
-				info.bDontBroadcast = bDontBroadcast;
-				info.pEvent = m_EventCopies.front();
-				info.pOwner = NULL;
-				hndl = handlesys->CreateHandle(m_EventType, &info, NULL, g_pCoreIdent, NULL);
-
-				pForward->PushCell(hndl);
-			} else {
-				pForward->PushCell(BAD_HANDLE);
-			}
-
-			pForward->PushString(pHook->name.c_str());
-			pForward->PushCell(bDontBroadcast);
-			pForward->Execute(NULL);
-
-			if (pHook->postCopy)
-			{
-				/* Free handle */
-				HandleSecurity sec(NULL, g_pCoreIdent);
-				handlesys->FreeHandle(hndl, &sec);
-
-				/* Free event structure */
-				gameevents->FreeEvent(info.pEvent);
-				m_EventCopies.pop();
-			}
-		}
-
-		/* Decrement reference count, check if a delayed delete is needed */
-		if (--pHook->refCount == 0)
-		{
-			assert(pHook->pPostHook == NULL);
-			assert(pHook->pPreHook == NULL);
-			m_EventHooks.remove(pHook->name.c_str());
-			delete pHook;
-		}
-	}
-
+	EventDispatch frame = m_EventStack.front();
 	m_EventStack.pop();
+	auto *hook = frame.hook;
+	if (!hook)
+		return;
+
+	if (hook->post && hook->post->GetFunctionCount() && (frame.copy || !hook->copies))
+	{
+		EventInfo info(frame.copy, nullptr, hook->side, dontBroadcast);
+		Handle_t handle = BAD_HANDLE;
+		if (frame.copy)
+			handle = handlesys->CreateHandle(m_EventType, &info, nullptr, g_pCoreIdent, nullptr);
+
+		if (!frame.copy || handle != BAD_HANDLE)
+		{
+			hook->post->PushCell(handle);
+			hook->post->PushString(hook->name.c_str());
+			hook->post->PushCell(dontBroadcast);
+			hook->post->Execute(nullptr);
+		}
+		if (handle != BAD_HANDLE)
+		{
+			HandleSecurity sec(nullptr, g_pCoreIdent);
+			handlesys->FreeHandle(handle, &sec);
+		}
+	}
+	if (frame.copy)
+		gameevents->FreeEvent(frame.copy);
+
+	if (--hook->active == 0)
+	{
+		if (hook->registrations.empty())
+			RemoveHook(hook);
+		else
+			hook->ActivatePending();
+	}
+}
+
+bool EventManager::OnFireEvent(IGameEvent *event, bool dontBroadcast)
+{
+	if (!event)
+		RETURN_META_VALUE(MRES_IGNORED, false);
+
+	bool broadcast = dontBroadcast;
+	if (!BeginEvent(event, EventSide::Server, broadcast))
+		RETURN_META_VALUE(MRES_SUPERCEDE, false);
+	if (broadcast != dontBroadcast)
+		RETURN_META_VALUE_NEWPARAMS(MRES_IGNORED, true, &IGameEventManager2::FireEvent, (event, broadcast));
 
 	RETURN_META_VALUE(MRES_IGNORED, true);
 }
+
+bool EventManager::OnFireEvent_Post(IGameEvent *event, bool dontBroadcast)
+{
+	if (event)
+		EndEvent(dontBroadcast);
+	RETURN_META_VALUE(MRES_IGNORED, true);
+}
+
+#if SOURCE_ENGINE == SE_BMS
+bool EventManager::OnFireEventClient(IGameEvent *event)
+{
+	if (!event)
+		RETURN_META_VALUE(MRES_IGNORED, false);
+
+	bool dontBroadcast = true;
+	if (!BeginEvent(event, EventSide::Client, dontBroadcast))
+		RETURN_META_VALUE(MRES_SUPERCEDE, false);
+	RETURN_META_VALUE(MRES_IGNORED, true);
+}
+
+bool EventManager::OnFireEventClient_Post(IGameEvent *event)
+{
+	if (event)
+		EndEvent(true);
+	RETURN_META_VALUE(MRES_IGNORED, true);
+}
+
+int EventManager::OnLoadEventsFromFile_Post(const char *)
+{
+	RestoreListeners();
+	RETURN_META_VALUE(MRES_IGNORED, 0);
+}
+#endif

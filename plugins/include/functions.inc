@@ -619,3 +619,16 @@ typeset RequestFrameCallback {
  * @param data          Value to be passed on the invocation of the Function.
  */
 native void RequestFrame(RequestFrameCallback Function, any data=0);
+
+/**
+ * Calls a function once at the next local Black Mesa client FRAME_START,
+ * before OnFrameStageNotifyClient. No active map or local server is required.
+ * Requests made inside a callback wait for the following frame. Requests
+ * survive map changes and are skipped if the plugin is no longer running.
+ * Does nothing when the client frame hook is unavailable.
+ *
+ * @param Function      Callback with zero or one argument.
+ * @param data          Optional value passed to the callback.
+ * @error               Invalid function id.
+ */
+native void RequestFrameClient(RequestFrameCallback Function, any data=0);

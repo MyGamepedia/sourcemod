@@ -35,7 +35,6 @@
 #include "sm_globals.h"
 #include "sourcemm_api.h"
 #include <sm_namehashset.h>
-#include <sh_list.h>
 #include <sh_stack.h>
 #include <IHandleSys.h>
 #include <IForwardSys.h>
@@ -45,42 +44,27 @@ class IClient;
 
 using namespace SourceHook;
 
+enum class EventSide { Server, Client };
+
 struct EventInfo
 {
-	EventInfo()
+	EventInfo(IGameEvent *event, IdentityToken_t *owner, EventSide side, bool dontBroadcast)
+	  : pEvent(event), pOwner(owner), side(side), bDontBroadcast(dontBroadcast)
 	{
 	}
-	EventInfo(IGameEvent *ev, IdentityToken_t *owner) : pEvent(ev), pOwner(owner)
-	{
-	}
+
 	IGameEvent *pEvent;
 	IdentityToken_t *pOwner;
+	EventSide side;
 	bool bDontBroadcast;
 };
 
-struct EventHook
-{
-	EventHook()
-	{
-		pPreHook = NULL;
-		pPostHook = NULL;
-		postCopy = false;
-		refCount = 0;
-	}
-	IChangeableForward *pPreHook;
-	IChangeableForward *pPostHook;
-	bool postCopy;
-	unsigned int refCount;
-	std::string name;
+struct EventHook;
 
-	static inline bool matches(const char *name, const EventHook *hook)
-	{
-		return strcmp(name, hook->name.c_str()) == 0;
-	}
-	static inline uint32_t hash(const detail::CharsAndLength &key)
-	{
-		return key.hash();
-	}
+struct EventDispatch
+{
+	EventHook *hook;
+	IGameEvent *copy;
 };
 
 enum EventHookMode
@@ -101,48 +85,47 @@ enum EventHookError
 class EventManager :
 	public SMGlobalClass,
 	public IHandleTypeDispatch,
-	public IPluginsListener,
-	public IGameEventListener2
+	public IPluginsListener
 {
 public:
-	EventManager();
-	~EventManager();
-public: // SMGlobalClass
-	void OnSourceModAllInitialized();
-	void OnSourceModShutdown();
-public: // IHandleTypeDispatch
-	void OnHandleDestroy(HandleType_t type, void *object);
-public: // IPluginsListener
-	void OnPluginUnloaded(IPlugin *plugin);
-public: // IGameEventListener2
-	void FireGameEvent(IGameEvent *pEvent);
-#if SOURCE_ENGINE >= SE_LEFT4DEAD
-	int GetEventDebugID();
-#endif
-public:
-	/**
-	 * Get the 'GameEvent' handle type ID.
-	 */
-	inline HandleType_t GetHandleType()
-	{
-		return m_EventType;
-	}
-public:
-	EventHookError HookEvent(const char *name, IPluginFunction *pFunction, EventHookMode mode=EventHookMode_Post);
-	EventHookError UnhookEvent(const char *name, IPluginFunction *pFunction, EventHookMode mode=EventHookMode_Post);
-	EventInfo *CreateEvent(IPluginContext *pContext, const char *name, bool force=false);
-	void FireEvent(EventInfo *pInfo, bool bDontBroadcast=false);
+	void OnSourceModAllInitialized() override;
+	void OnSourceModLevelChange(const char *mapName) override;
+	void OnSourceModShutdown() override;
+	void OnHandleDestroy(HandleType_t type, void *object) override;
+	void OnPluginUnloaded(IPlugin *plugin) override;
+
+	HandleType_t GetHandleType() const { return m_EventType; }
+	bool HasClientEvents() const { return m_ClientPreId && m_ClientPostId; }
+
+	EventHookError HookEvent(const char *name, IPluginFunction *function, EventHookMode mode, EventSide side);
+	EventHookError UnhookEvent(const char *name, IPluginFunction *function, EventHookMode mode, EventSide side);
+	Handle_t CreateEvent(IPluginContext *context, const char *name, bool force);
+	void FireEvent(IGameEvent *event, EventSide side, bool dontBroadcast);
 	void FireEventToClient(EventInfo *pInfo, IClient *pClient);
-	void CancelCreatedEvent(EventInfo *pInfo);
-private: // IGameEventManager2 hooks
-	bool OnFireEvent(IGameEvent *pEvent, bool bDontBroadcast);
-	bool OnFireEvent_Post(IGameEvent *pEvent, bool bDontBroadcast);
+
 private:
-	HandleType_t m_EventType;
-	NameHashSet<EventHook *> m_EventHooks;
-	CStack<EventInfo *> m_FreeEvents;
-	CStack<EventHook *> m_EventStack;
-	CStack<IGameEvent *> m_EventCopies;
+	using HookMap = NameHashSet<EventHook *>;
+	HookMap &Hooks(EventSide side) { return side == EventSide::Client ? m_ClientHooks : m_ServerHooks; }
+	void RestoreListeners();
+	void RemoveHook(EventHook *hook);
+
+	bool BeginEvent(IGameEvent *event, EventSide side, bool &dontBroadcast);
+	void EndEvent(bool dontBroadcast);
+
+	bool OnFireEvent(IGameEvent *event, bool dontBroadcast);
+	bool OnFireEvent_Post(IGameEvent *event, bool dontBroadcast);
+#if SOURCE_ENGINE == SE_BMS
+	bool OnFireEventClient(IGameEvent *event);
+	bool OnFireEventClient_Post(IGameEvent *event);
+	int OnLoadEventsFromFile_Post(const char *filename);
+#endif
+
+	HandleType_t m_EventType = 0;
+	int m_ClientPreId = 0;
+	int m_ClientPostId = 0;
+	HookMap m_ServerHooks;
+	HookMap m_ClientHooks;
+	CStack<EventDispatch> m_EventStack;
 };
 
 extern EventManager g_EventManager;

@@ -2003,6 +2003,16 @@ void PlayerManager::MaxPlayersChanged( int newvalue /*= -1*/ )
 	}
 }
 
+void PlayerManager::MaxPlayersChangedClient(int newvalue)
+{
+	for (auto iter = m_hooks.begin(); iter != m_hooks.end(); ++iter)
+	{
+		IClientListener *listener = *iter;
+		if (listener->GetClientListenerVersion() >= 23)
+			listener->OnMaxPlayersChangedClient(newvalue);
+	}
+}
+
 int PlayerManager::GetClientFromSerial(unsigned int serial)
 {
 	serial_t s;

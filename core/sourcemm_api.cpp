@@ -40,10 +40,28 @@
 #include <IExtensionSys.h>
 #include <bridge/include/ILogger.h>
 
+#if SOURCE_ENGINE == SE_BMS
+#include <IClientEnvironment.h>
+#include <cdll_int.h>
+#include <icliententitylist.h>
+#include <replay/ienginereplay.h>
+#if defined PLATFORM_WINDOWS
+#include <windows.h>
+#elif defined PLATFORM_LINUX
+#include <dlfcn.h>
+#include <link.h>
+#endif
+#endif
+
 SourceMod_Core g_SourceMod_Core;
 IVEngineServer *engine = NULL;
 bool g_bIsDedicatedServer = false;
 #if SOURCE_ENGINE == SE_BMS
+bool g_bClientInEnvironment = false;
+IVEngineClient *g_pEngineClient = nullptr;
+IBaseClientDLL *g_pClientDLL = nullptr;
+CGlobalVarsBase *g_pClientGlobals = nullptr;
+IClientEntityList *g_pClientEntityList = nullptr;
 IServer *g_pIServer = NULL;
 #endif
 IServerGameDLL *gamedll = NULL;
@@ -64,6 +82,98 @@ IServerTools *servertools = NULL;
 IServerPluginHelpers *serverpluginhelpers = NULL;
 IServerPluginCallbacks *vsp_interface = NULL;
 int vsp_version = 0;
+
+#if SOURCE_ENGINE == SE_BMS
+namespace
+{
+#if defined PLATFORM_LINUX
+// The engine may have loaded the client by absolute path rather than by its SONAME.
+int FindClientModule(dl_phdr_info *info, size_t, void *data)
+{
+	const char *path = info->dlpi_name;
+	const char *slash = strrchr(path, '/');
+	const char *name = slash ? slash + 1 : path;
+	if (strcmp(name, "client.so") && strcmp(name, "client_client.so"))
+		return 0;
+
+	*static_cast<void **>(data) = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+	return 1;
+}
+#endif
+
+class ClientEnvironment final : public SMGlobalClass, public IClientEnvironment
+{
+public:
+	void Initialize(ISmmAPI *ismm)
+	{
+		g_bClientInEnvironment = false;
+		g_pEngineClient = nullptr;
+		g_pClientDLL = nullptr;
+		g_pClientGlobals = nullptr;
+		g_pClientEntityList = nullptr;
+		factory_ = nullptr;
+		if (g_bIsDedicatedServer)
+			return;
+
+		// Black Mesa loads the client module before the server DLL. Borrow its
+		// factory once, without loading the DLL or holding a reference to it.
+#if defined PLATFORM_WINDOWS
+		HMODULE module = GetModuleHandleA("client.dll");
+		if (module)
+			factory_ = reinterpret_cast<Factory>(GetProcAddress(module, "CreateInterface"));
+#elif defined PLATFORM_LINUX
+		void *module = nullptr;
+		dl_iterate_phdr(FindClientModule, &module);
+		if (module)
+		{
+			factory_ = reinterpret_cast<Factory>(dlsym(module, "CreateInterface"));
+			dlclose(module);
+		}
+#endif
+		g_bClientInEnvironment = factory_ != nullptr;
+		if (g_bClientInEnvironment)
+		{
+			g_pClientDLL = static_cast<IBaseClientDLL *>(factory_(CLIENT_DLL_INTERFACE_VERSION, nullptr));
+			// The engine may not have cached the client's entity list yet.
+			g_pClientEntityList = static_cast<IClientEntityList *>(
+				factory_(VCLIENTENTITYLIST_INTERFACE_VERSION, nullptr));
+
+			auto engineFactory = ismm->GetEngineFactory();
+			g_pEngineClient = static_cast<IVEngineClient *>(
+				engineFactory(VENGINE_CLIENT_INTERFACE_VERSION, nullptr));
+#if !defined(DEDICATED)
+			// This is the engine's client-side CGlobalVarsBase, even outside replay playback.
+			auto replay = static_cast<IEngineClientReplay *>(
+				engineFactory(ENGINE_REPLAY_CLIENT_INTERFACE_VERSION, nullptr));
+			if (replay)
+			{
+				auto globals = replay->GetClientGlobalVars();
+				if (globals && globals->IsClient())
+					g_pClientGlobals = globals;
+				if (!g_pClientEntityList)
+					g_pClientEntityList = replay->GetClientEntityList();
+			}
+#endif
+		}
+	}
+
+	void OnSourceModStartup(bool) override
+	{
+		sharesys->AddInterface(nullptr, this);
+	}
+
+	Factory GetClientFactory() const override
+	{
+		return g_bClientInEnvironment ? factory_ : nullptr;
+	}
+
+private:
+	Factory factory_ = nullptr;
+};
+
+ClientEnvironment s_ClientEnvironment;
+}
+#endif
 
 PLUGIN_EXPOSE(SourceMod, g_SourceMod_Core);
 
@@ -98,6 +208,7 @@ bool SourceMod_Core::Load(PluginId id, ISmmAPI *ismm, char *error, size_t maxlen
 #endif
 	g_bIsDedicatedServer = engine->IsDedicatedServer();
 #if SOURCE_ENGINE == SE_BMS
+	s_ClientEnvironment.Initialize(ismm);
 	g_pIServer = engine->GetIServer();
 #endif
 	GET_V_IFACE_CURRENT(GetServerFactory, serverClients, IServerGameClients, INTERFACEVERSION_SERVERGAMECLIENTS);

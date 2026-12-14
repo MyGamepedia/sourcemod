@@ -645,6 +645,16 @@ bool CoreProviderImpl::IsMapRunning()
 	return g_SourceMod.IsMapRunning();
 }
 
+bool CoreProviderImpl::IsClientMapRunning()
+{
+	return g_SourceMod.IsClientMapRunning();
+}
+
+int CoreProviderImpl::MaxClientsClient()
+{
+	return g_SourceMod.MaxClientsClient();
+}
+
 int CoreProviderImpl::MaxClients()
 {
 	return g_Players.MaxClients();

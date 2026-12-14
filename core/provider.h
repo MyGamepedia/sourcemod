@@ -57,7 +57,9 @@ public:
 	bool IsInitialPluginLoad() override;
 	bool IsEngineReady() override;
 	bool IsMapRunning() override;
+	bool IsClientMapRunning() override;
 	int MaxClients() override;
+	int MaxClientsClient() override;
 	bool DescribePlayer(int entRef, const char **namep, const char **authp, int *useridp) override;
 	void LogToGame(const char *message) override;
 	void ConPrint(const char *message) override;

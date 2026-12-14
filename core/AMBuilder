@@ -26,6 +26,7 @@ project.sources += [
   'CoreConfig.cpp',
   'Logger.cpp',
   'smn_halflife.cpp',
+  'smn_client.cpp',
   'smn_console.cpp',
   'UserMessages.cpp',
   'MenuManager.cpp',
@@ -119,6 +120,9 @@ for sdk_target in SM.sdk_targets:
     binary.sources += ['smn_protobuf.cpp']
   else:
     binary.sources += ['smn_bitbuffer.cpp']
+
+  if sdk['name'] == 'bms':
+    binary.sources += ['ClientPlayerManager.cpp']
 
   if sdk['name'] != 'blade':
     binary.sources += [

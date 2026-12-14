@@ -36,6 +36,9 @@
 #include <ISourceMod.h>
 #include <sh_stack.h>
 #include <sh_vector.h>
+#if SOURCE_ENGINE == SE_BMS
+#include <cdll_int.h>
+#endif
 
 using namespace SourceHook;
 
@@ -137,10 +140,34 @@ public: // ISourceMod
 	int GetPluginId();
 	int GetShApiVersion();
 	bool IsMapRunning();
+	bool IsClientMapRunning() const;
+#if SOURCE_ENGINE == SE_BMS
+	void RequestFrameClient(IPluginContext *context, funcid_t function, cell_t data);
+#endif
+	int MaxClientsClient() const { return m_MaxClientsClient; }
+	float TickedTimeClient() const { return static_cast<float>(m_ClientTickedTime); }
 private:
 	void ShutdownServices();
 	void LoadInitialPlugins();
+	int m_MaxClientsClient = 0;
+	double m_ClientTickedTime = 0.0;
 #if SOURCE_ENGINE == SE_BMS
+	void InstallClientMapHooks(bool late);
+	void RemoveClientMapHooks();
+	void LevelInitPreEntityClient(const char *mapName);
+	void LevelInitPostEntityClient();
+	void LevelShutdownClient();
+	void FrameStageNotifyClient(ClientFrameStage_t stage);
+	void UpdateMaxClientsClient();
+	enum class ClientMapState { None, Loading, Running };
+	ClientMapState m_ClientMapState = ClientMapState::None;
+	int m_ClientPreEntityHook = 0;
+	int m_ClientPostEntityHook = 0;
+	int m_ClientShutdownHook = 0;
+	int m_ClientFrameStageHook = 0;
+	int m_LastClientFrame = -1;
+	int m_LastClientTick = -1;
+
 	void InitializePostInitHook();
 	void RemovePostInitHook();
 	void PostInit_Post();

@@ -35,116 +35,96 @@
 #include "PlayerManager.h"
 #include "logic_bridge.h"
 
-static cell_t sm_HookEvent(IPluginContext *pContext, const cell_t *params)
+static cell_t ChangeEventHook(IPluginContext *context, const cell_t *params, EventSide side,
+                              bool remove, bool optional)
 {
 	char *name;
-	IPluginFunction *pFunction;
+	context->LocalToString(params[1], &name);
+	IPluginFunction *function = context->GetFunctionById(params[2]);
+	if (!function)
+		return context->ThrowNativeError("Invalid function id (%X)", params[2]);
+	if (params[3] < EventHookMode_Pre || params[3] > EventHookMode_PostNoCopy)
+		return context->ThrowNativeError("Invalid event hook mode (%d)", params[3]);
 
-	pContext->LocalToString(params[1], &name);
-	pFunction = pContext->GetFunctionById(params[2]);
-
-	if (!pFunction)
+	auto mode = static_cast<EventHookMode>(params[3]);
+	EventHookError err = remove ? g_EventManager.UnhookEvent(name, function, mode, side)
+	                            : g_EventManager.HookEvent(name, function, mode, side);
+	switch (err)
 	{
-		return pContext->ThrowNativeError("Invalid function id (%X)", params[2]);
+		case EventHookErr_Okay:
+			return 1;
+		case EventHookErr_InvalidEvent:
+			if (optional)
+				return 0;
+			return context->ThrowNativeError("Game event \"%s\" does not exist", name);
+		case EventHookErr_NotActive:
+			return context->ThrowNativeError("Game event \"%s\" has no active hook", name);
+		default:
+			return context->ThrowNativeError("Invalid hook callback specified for game event \"%s\"", name);
 	}
+}
 
-	if (g_EventManager.HookEvent(name, pFunction, static_cast<EventHookMode>(params[3])) == EventHookErr_InvalidEvent)
-	{
-		return pContext->ThrowNativeError("Game event \"%s\" does not exist", name);
-	}
+static cell_t sm_HookEvent(IPluginContext *context, const cell_t *params)
+{
+	return ChangeEventHook(context, params, EventSide::Server, false, false);
+}
 
+static cell_t sm_HookEventEx(IPluginContext *context, const cell_t *params)
+{
+	return ChangeEventHook(context, params, EventSide::Server, false, true);
+}
+
+static cell_t sm_HookEventExClient(IPluginContext *context, const cell_t *params)
+{
+	return ChangeEventHook(context, params, EventSide::Client, false, true);
+}
+
+static cell_t sm_UnhookEvent(IPluginContext *context, const cell_t *params)
+{
+	return ChangeEventHook(context, params, EventSide::Server, true, false);
+}
+
+static cell_t sm_UnhookEventClient(IPluginContext *context, const cell_t *params)
+{
+	return ChangeEventHook(context, params, EventSide::Client, true, false);
+}
+
+static cell_t sm_CreateEvent(IPluginContext *context, const cell_t *params)
+{
+	char *name;
+	context->LocalToString(params[1], &name);
+	return g_EventManager.CreateEvent(context, name, params[2] != 0);
+}
+
+static cell_t FireCreatedEvent(IPluginContext *context, Handle_t handle, EventSide side, bool dontBroadcast)
+{
+	EventInfo *info;
+	HandleSecurity sec(context->GetIdentity(), g_pCoreIdent);
+	HandleError err = handlesys->ReadHandle(handle, g_EventManager.GetHandleType(), &sec, (void **)&info);
+	if (err != HandleError_None)
+		return context->ThrowNativeError("Invalid game event handle %x (error %d)", handle, err);
+	if (context->GetIdentity() != info->pOwner)
+		return context->ThrowNativeError("Game event \"%s\" could not be fired because it was not created by this plugin", info->pEvent->GetName());
+	if (side == EventSide::Client && !g_EventManager.HasClientEvents())
+		return context->ThrowNativeError("Local client events are unavailable");
+
+	// Transfer ownership before entering any Pre/Post callbacks. A nested
+	// Fire or Cancel cannot reuse the created handle after the engine frees it.
+	IGameEvent *event = info->pEvent;
+	info->pEvent = nullptr;
+	handlesys->FreeHandle(handle, &sec);
+	g_EventManager.FireEvent(event, side, dontBroadcast);
 	return 1;
 }
 
-static cell_t sm_HookEventEx(IPluginContext *pContext, const cell_t *params)
+static cell_t sm_FireEvent(IPluginContext *context, const cell_t *params)
 {
-	char *name;
-	IPluginFunction *pFunction;
-
-	pContext->LocalToString(params[1], &name);
-	pFunction = pContext->GetFunctionById(params[2]);
-
-	if (!pFunction)
-	{
-		return pContext->ThrowNativeError("Invalid function id (%X)", params[2]);
-	}
-
-	if (g_EventManager.HookEvent(name, pFunction, static_cast<EventHookMode>(params[3])) == EventHookErr_InvalidEvent)
-	{
-		return 0;
-	}
-
-	return 1;
+	return FireCreatedEvent(context, static_cast<Handle_t>(params[1]), EventSide::Server, params[2] != 0);
 }
 
-static cell_t sm_UnhookEvent(IPluginContext *pContext, const cell_t *params)
+static cell_t sm_FireEventClient(IPluginContext *context, const cell_t *params)
 {
-	char *name;
-	IPluginFunction *pFunction;
-
-	pContext->LocalToString(params[1], &name);
-	pFunction = pContext->GetFunctionById(params[2]);
-
-	if (!pFunction)
-	{
-		return pContext->ThrowNativeError("Invalid function id (%X)", params[2]);
-	}
-
-	EventHookError err = g_EventManager.UnhookEvent(name, pFunction, static_cast<EventHookMode>(params[3]));
-
-	/* Possible errors that UnhookGameEvent can return */
-	if (err == EventHookErr_NotActive)
-	{
-		return pContext->ThrowNativeError("Game event \"%s\" has no active hook", name);
-	} else if (err == EventHookErr_InvalidCallback) {
-		return pContext->ThrowNativeError("Invalid hook callback specified for game event \"%s\"", name);
-	}
-
-	return 1;
-}
-
-static cell_t sm_CreateEvent(IPluginContext *pContext, const cell_t *params)
-{
-	char *name;
-	EventInfo *pInfo;
-
-	pContext->LocalToString(params[1], &name);
-
-	pInfo = g_EventManager.CreateEvent(pContext, name, params[2] ? true : false);
-
-	if (pInfo)
-	{
-		return handlesys->CreateHandle(g_EventManager.GetHandleType(), pInfo, pContext->GetIdentity(), g_pCoreIdent, NULL);
-	}
-
-	return BAD_HANDLE;
-}
-
-static cell_t sm_FireEvent(IPluginContext *pContext, const cell_t *params)
-{
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	EventInfo *pInfo;
-        HandleSecurity sec(pContext->GetIdentity(), g_pCoreIdent);
-
-	if ((err=handlesys->ReadHandle(hndl, g_EventManager.GetHandleType(), &sec, (void **)&pInfo))
-		!= HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid game event handle %x (error %d)", hndl, err);
-	}
-
-	/* If identities do not match, don't fire event */
-	if (pContext->GetIdentity() != pInfo->pOwner)
-	{
-		return pContext->ThrowNativeError("Game event \"%s\" could not be fired because it was not created by this plugin", pInfo->pEvent->GetName());
-	}
-
-	g_EventManager.FireEvent(pInfo, params[2] ? true : false);
-
-	/* Free handle on game event */
-	handlesys->FreeHandle(hndl, &sec);
-
-	return 1;
+	return FireCreatedEvent(context, static_cast<Handle_t>(params[1]), EventSide::Client, true);
 }
 
 static cell_t sm_FireEventToClient(IPluginContext *pContext, const cell_t *params)
@@ -159,6 +139,9 @@ static cell_t sm_FireEventToClient(IPluginContext *pContext, const cell_t *param
 	{
 		return pContext->ThrowNativeError("Invalid game event handle %x (error %d)", hndl, err);
 	}
+
+	if (pInfo->side == EventSide::Client)
+		return pContext->ThrowNativeError("Cannot send a client event through the server");
 
 	int client = params[2];
 	CPlayer *pPlayer = g_Players.GetPlayerByIndex(client);
@@ -189,7 +172,7 @@ static cell_t sm_CancelCreatedEvent(IPluginContext *pContext, const cell_t *para
 	Handle_t hndl = static_cast<Handle_t>(params[1]);
 	HandleError err;
 	EventInfo *pInfo;
-        HandleSecurity sec(pContext->GetIdentity(), g_pCoreIdent);
+	HandleSecurity sec(pContext->GetIdentity(), g_pCoreIdent);
 
 	if ((err=handlesys->ReadHandle(hndl, g_EventManager.GetHandleType(), &sec, (void **)&pInfo))
 		!= HandleError_None)
@@ -203,9 +186,7 @@ static cell_t sm_CancelCreatedEvent(IPluginContext *pContext, const cell_t *para
 		return pContext->ThrowNativeError("Game event \"%s\" could not be canceled because it was not created by this plugin", pInfo->pEvent->GetName());
 	}
 
-	g_EventManager.CancelCreatedEvent(pInfo);
-
-	/* Free handle on game event */
+	/* The handle still owns the event, so OnHandleDestroy will free it. */
 	handlesys->FreeHandle(hndl, &sec);
 
 	return 1;
@@ -433,7 +414,8 @@ static cell_t sm_SetEventBroadcast(IPluginContext *pContext, const cell_t *param
 		return pContext->ThrowNativeError("Invalid game event handle %x (error %d)", hndl, err);
 	}
 
-	pInfo->bDontBroadcast = params[2] ? true : false;
+	if (pInfo->side != EventSide::Client)
+		pInfo->bDontBroadcast = params[2] != 0;
 
 	return 1;
 }
@@ -459,6 +441,9 @@ REGISTER_NATIVES(gameEventNatives)
 	{"HookEvent",			sm_HookEvent},
 	{"HookEventEx",			sm_HookEventEx},
 	{"UnhookEvent",			sm_UnhookEvent},
+	{"HookEventExClient",	sm_HookEventExClient},
+	{"UnhookEventClient",	sm_UnhookEventClient},
+	{"FireEventClient",		sm_FireEventClient},
 	{"CreateEvent",			sm_CreateEvent},
 	{"FireEvent",			sm_FireEvent},
 	{"CancelCreatedEvent",	sm_CancelCreatedEvent},
@@ -475,6 +460,7 @@ REGISTER_NATIVES(gameEventNatives)
 
 	// Transitional syntax support.
 	{"Event.Fire",			sm_FireEvent},
+	{"Event.FireClient",	sm_FireEventClient},
 	{"Event.FireToClient",	sm_FireEventToClient},
 	{"Event.Cancel",		sm_CancelCreatedEvent},
 	{"Event.GetName",		sm_GetEventName},

@@ -132,6 +132,14 @@ native void TriggerTimer(Handle timer, bool reset=false);
 native float GetTickedTime();
 
 /**
+ * Returns accumulated client simulation time in seconds across maps, or zero
+ * without client globals. Adds positive tick deltas sampled at render start.
+ * The first frame of each map establishes a new baseline. Server timers are
+ * independent of this clock.
+ */
+native float GetTickedTimeClient();
+
+/**
  * Returns an estimate of the time left before the map ends.  If the server
  * has not processed any frames yet (i.e. no players have joined the map yet),
  * then the time left returned will always be infinite.
@@ -171,6 +179,11 @@ native bool ExtendMapTimeLimit(int time);
  * @return              Number of seconds in between ticks.
  */
 native float GetTickInterval();
+
+/**
+ * Returns seconds per local client tick, or zero without client globals.
+ */
+native float GetTickIntervalClient();
 
 /**
  * Notification that the map's time left has changed via a change in the time

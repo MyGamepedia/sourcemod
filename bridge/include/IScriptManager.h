@@ -85,6 +85,7 @@ public:
 	virtual void FreePluginList(const CVector<SMPlugin *> *list) = 0;
 	virtual void AddFunctionsToForward(const char *name, IChangeableForward *fwd) = 0;
 	virtual void NotifyEngineReady() = 0;
+	virtual void SyncMaxClientsClient(int maxClients) = 0;
 };
 
 class AutoPluginList

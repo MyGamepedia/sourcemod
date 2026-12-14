@@ -50,7 +50,10 @@
 #include <bridge/include/ILogger.h>
 
 #if SOURCE_ENGINE == SE_BMS
+#include "ClientPlayerManager.h"
+#include <deque>
 #include <ienginevgui.h>
+#include <cdll_int.h>
 #include <iserver.h>
 #endif
 
@@ -61,6 +64,10 @@ SH_DECL_HOOK1_void(IServerGameDLL, Think, SH_NOATTRIB, false, bool);
 SH_DECL_HOOK1_void(IVEngineServer, ServerCommand, SH_NOATTRIB, false, const char *);
 SH_DECL_HOOK0(IVEngineServer, GetMapEntitiesString, SH_NOATTRIB, 0, const char *);
 #if SOURCE_ENGINE == SE_BMS
+SH_DECL_HOOK1_void(IBaseClientDLL, LevelInitPreEntity, SH_NOATTRIB, false, const char *);
+SH_DECL_HOOK0_void(IBaseClientDLL, LevelInitPostEntity, SH_NOATTRIB, false);
+SH_DECL_HOOK0_void(IBaseClientDLL, LevelShutdown, SH_NOATTRIB, false);
+SH_DECL_HOOK1_void(IBaseClientDLL, FrameStageNotify, SH_NOATTRIB, false, ClientFrameStage_t);
 SH_DECL_MANUALHOOK0_void(EngineVGui_PostInit, 0, 0, 0);
 SH_DECL_MANUALHOOK0_void(ServerGameDLL_PostInit, 0, 0, 0);
 #endif
@@ -72,6 +79,13 @@ ISourcePawnEnvironment *g_pPawnEnv = NULL;
 IdentityToken_t *g_pCoreIdent = NULL;
 IForward *g_pOnMapInit = nullptr;
 IForward *g_pOnMapEnd = nullptr;
+#if SOURCE_ENGINE == SE_BMS
+static IForward *s_OnMapInitClient = nullptr;
+static IForward *s_OnMapStartClient = nullptr;
+static IForward *s_OnMapEndClient = nullptr;
+static IForward *s_OnFrameStageNotifyClient = nullptr;
+static IForward *s_OnGameFrameClient = nullptr;
+#endif
 IGameConfig *g_pGameConf = NULL;
 bool g_Loaded = false;
 bool sm_show_debug_spew = false;
@@ -259,6 +273,8 @@ void SourceModBase::StartSourceMod(bool late)
 	}
 	
 #if SOURCE_ENGINE == SE_BMS
+	InstallClientMapHooks(late);
+
 	/* Gamedata is ready now; late loads have already missed PostInit. */
 	if (!late)
 	{
@@ -318,6 +334,216 @@ void SourceModBase::LoadInitialPlugins()
 }
 
 #if SOURCE_ENGINE == SE_BMS
+struct ClientFrameAction
+{
+	Handle_t owner;
+	funcid_t function;
+	cell_t data;
+};
+
+// SourcePawn requests and client frame callbacks run on the main thread.
+static std::deque<ClientFrameAction> s_ClientFrameActions;
+
+void SourceModBase::RequestFrameClient(IPluginContext *context, funcid_t function, cell_t data)
+{
+	if (!m_ClientFrameStageHook)
+		return;
+
+	IPlugin *plugin = scripts->FindPluginByContext(context);
+	if (plugin)
+		s_ClientFrameActions.push_back({plugin->GetMyHandle(), function, data});
+}
+
+static void RunClientFrameActions()
+{
+	// Only consume the original batch. Callbacks can enqueue more work.
+	size_t count = s_ClientFrameActions.size();
+	while (count-- && !s_ClientFrameActions.empty())
+	{
+		ClientFrameAction action = s_ClientFrameActions.front();
+		s_ClientFrameActions.pop_front();
+
+		// A preceding callback may have unloaded the owner.
+		IPlugin *plugin = scripts->FindPluginByHandle(action.owner, nullptr);
+		if (!plugin || plugin->GetStatus() != Plugin_Running)
+			continue;
+
+		IPluginFunction *function = plugin->GetBaseContext()->GetFunctionById(action.function);
+		if (function && function->IsRunnable())
+		{
+			function->PushCell(action.data);
+			function->Execute(nullptr);
+		}
+	}
+}
+
+void SourceModBase::InstallClientMapHooks(bool late)
+{
+	if (!g_bClientInEnvironment)
+		return;
+
+	if (!g_pClientDLL)
+	{
+		logger->LogError("[SM] Could not acquire %s for client map forwards.", CLIENT_DLL_INTERFACE_VERSION);
+		return;
+	}
+
+	m_ClientPreEntityHook = SH_ADD_HOOK(IBaseClientDLL, LevelInitPreEntity, g_pClientDLL,
+	                                    SH_MEMBER(this, &SourceModBase::LevelInitPreEntityClient), false);
+	m_ClientPostEntityHook = SH_ADD_HOOK(IBaseClientDLL, LevelInitPostEntity, g_pClientDLL,
+	                                     SH_MEMBER(this, &SourceModBase::LevelInitPostEntityClient), true);
+	m_ClientShutdownHook = SH_ADD_HOOK(IBaseClientDLL, LevelShutdown, g_pClientDLL,
+	                                   SH_MEMBER(this, &SourceModBase::LevelShutdownClient), false);
+	if (!m_ClientPreEntityHook || !m_ClientPostEntityHook || !m_ClientShutdownHook)
+	{
+		RemoveClientMapHooks();
+		logger->LogError("[SM] Could not install client map hooks on %s.", CLIENT_DLL_INTERFACE_VERSION);
+		return;
+	}
+
+	m_ClientFrameStageHook = SH_ADD_HOOK(IBaseClientDLL, FrameStageNotify, g_pClientDLL,
+	                                     SH_MEMBER(this, &SourceModBase::FrameStageNotifyClient), true);
+	if (!m_ClientFrameStageHook)
+		logger->LogError("[SM] Could not hook client FrameStageNotify on %s.", CLIENT_DLL_INTERFACE_VERSION);
+	if (!g_pClientGlobals)
+		logger->LogError("[SM] Client globals unavailable. Client time and player limits will return zero.");
+	if (!g_pClientEntityList)
+		logger->LogError("[SM] Client entity list unavailable.");
+
+	s_OnMapInitClient = forwardsys->CreateForward("OnMapInitClient", ET_Ignore, 1, nullptr, Param_String);
+	s_OnMapStartClient = forwardsys->CreateForward("OnMapStartClient", ET_Ignore, 0, nullptr);
+	s_OnMapEndClient = forwardsys->CreateForward("OnMapEndClient", ET_Ignore, 0, nullptr);
+	s_OnFrameStageNotifyClient = forwardsys->CreateForward("OnFrameStageNotifyClient", ET_Ignore, 1, nullptr, Param_Cell);
+	s_OnGameFrameClient = forwardsys->CreateForward("OnGameFrameClient", ET_Ignore, 0, nullptr);
+
+	ClientPlayers::Initialize();
+	if (late && g_pEngineClient && g_pEngineClient->IsInGame())
+	{
+		m_ClientMapState = ClientMapState::Running;
+		ClientPlayers::BeginMap();
+	}
+
+	UpdateMaxClientsClient();
+	if (IsClientMapRunning())
+		ClientPlayers::Synchronize(true);
+}
+
+void SourceModBase::RemoveClientMapHooks()
+{
+	ClientPlayers::Shutdown();
+	s_ClientFrameActions.clear();
+	for (int *id : {&m_ClientPreEntityHook, &m_ClientPostEntityHook, &m_ClientShutdownHook, &m_ClientFrameStageHook})
+	{
+		if (*id)
+		{
+			SH_REMOVE_HOOK_ID(*id);
+			*id = 0;
+		}
+	}
+
+	for (IForward **forward : {&s_OnMapInitClient, &s_OnMapStartClient, &s_OnMapEndClient,
+	                            &s_OnFrameStageNotifyClient, &s_OnGameFrameClient})
+	{
+		if (*forward)
+		{
+			forwardsys->ReleaseForward(*forward);
+			*forward = nullptr;
+		}
+	}
+}
+
+void SourceModBase::LevelInitPreEntityClient(const char *mapName)
+{
+	ClientPlayers::BeginMap();
+	m_ClientMapState = ClientMapState::Loading;
+	m_LastClientFrame = -1;
+	m_LastClientTick = -1;
+	UpdateMaxClientsClient();
+
+	// A remote connection never goes through the local server's LevelInit.
+	if (!m_DidInitialPluginLoad)
+		BootstrapEngine(false);
+
+	s_OnMapInitClient->PushString(mapName ? mapName : "");
+	s_OnMapInitClient->Execute();
+}
+
+void SourceModBase::LevelInitPostEntityClient()
+{
+	if (m_ClientMapState == ClientMapState::Loading)
+	{
+		m_ClientMapState = ClientMapState::Running;
+		UpdateMaxClientsClient();
+		ClientPlayers::Synchronize(true);
+		s_OnMapStartClient->Execute();
+	}
+}
+
+void SourceModBase::LevelShutdownClient()
+{
+	// Shutdown can also run before the first connection or after a failed load.
+	if (m_ClientMapState != ClientMapState::None)
+	{
+		m_ClientMapState = ClientMapState::None;
+		ClientPlayers::EndMap();
+		UpdateMaxClientsClient();
+		s_OnMapEndClient->Execute();
+	}
+}
+
+void SourceModBase::UpdateMaxClientsClient()
+{
+	if (!g_pClientGlobals)
+		return;
+
+	// Mirror the engine even when it retains the previous limit after disconnect.
+	const int limit = g_pClientGlobals->maxClients;
+	if (limit == m_MaxClientsClient)
+		return;
+
+	ClientPlayers::SetLimit(limit);
+	m_MaxClientsClient = limit;
+	scripts->SyncMaxClientsClient(limit);
+	g_Players.MaxPlayersChangedClient(limit);
+}
+
+void SourceModBase::FrameStageNotifyClient(ClientFrameStage_t stage)
+{
+	UpdateMaxClientsClient();
+	if (stage == FRAME_START)
+		RunClientFrameActions();
+
+	if (m_ClientMapState == ClientMapState::None)
+		return;
+
+	if (IsClientMapRunning() && (stage == FRAME_NET_UPDATE_END || stage == FRAME_RENDER_START))
+		ClientPlayers::Synchronize(stage == FRAME_NET_UPDATE_END);
+
+	// Network updates and prediction can temporarily replace tickcount. Sample
+	// the client clock once per rendered frame, with a fresh baseline per map.
+	bool newFrame = stage == FRAME_RENDER_START && IsClientMapRunning();
+	if (newFrame && g_pClientGlobals)
+	{
+		newFrame = m_LastClientFrame != g_pClientGlobals->framecount;
+		if (newFrame)
+		{
+			m_LastClientFrame = g_pClientGlobals->framecount;
+			int tick = g_pClientGlobals->tickcount;
+			if (m_LastClientTick >= 0 && tick > m_LastClientTick && g_pClientGlobals->interval_per_tick > 0)
+				m_ClientTickedTime += double(tick - m_LastClientTick) * g_pClientGlobals->interval_per_tick;
+			m_LastClientTick = tick;
+		}
+	}
+
+	if (s_OnFrameStageNotifyClient->GetFunctionCount())
+	{
+		s_OnFrameStageNotifyClient->PushCell(stage);
+		s_OnFrameStageNotifyClient->Execute();
+	}
+	if (newFrame && IsClientMapRunning() && s_OnGameFrameClient->GetFunctionCount())
+		s_OnGameFrameClient->Execute();
+}
+
 void SourceModBase::InitializePostInitHook()
 {
 	const char *offsetName = g_bIsDedicatedServer
@@ -640,6 +866,10 @@ void SourceModBase::CloseSourceMod()
 
 	if (g_Loaded)
 	{
+#if SOURCE_ENGINE == SE_BMS
+		LevelShutdownClient();
+		RemoveClientMapHooks();
+#endif
 		/* Force a level end */
 		LevelShutdown();
 		ShutdownServices();
@@ -905,6 +1135,15 @@ int SourceModBase::GetShApiVersion()
 	g_SMAPI->GetShVersions(api, impl);
 
 	return api;
+}
+
+bool SourceModBase::IsClientMapRunning() const
+{
+#if SOURCE_ENGINE == SE_BMS
+	return m_ClientMapState == ClientMapState::Running;
+#else
+	return false;
+#endif
 }
 
 bool SourceModBase::IsMapRunning()

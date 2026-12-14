@@ -2,6 +2,7 @@
 
 #include "extension.h"
 #include "listeners.h"
+#include <IClientEnvironment.h>
 
 #include <cstdarg>
 #include <cstdio>
@@ -71,19 +72,19 @@ bool DHooksClientEntityManager::Initialize(SourceMod::IGameConfig *gameConfig,
 bool DHooksClientEntityManager::ResolveClientInterfaces(char *error, size_t maxlength)
 {
 #if defined(_WIN32) && !defined(_WIN64)
-	HMODULE clientModule = GetModuleHandleA("client.dll");
-	if (!clientModule)
+	// The core checks for a local client once, before loading extensions.
+	// Do not probe the module again on a dedicated server or after a map change.
+	SourceMod::IClientEnvironment *clientEnvironment = nullptr;
+	if (!SM_GET_LATE_IFACE(CLIENTENVIRONMENT, clientEnvironment))
 	{
-		SetError(error, maxlength, "Can't resolve client interfaces, client.dll is not loaded! Expected on a dedicated server.");
+		SetError(error, maxlength, "SourceMod does not provide IClientEnvironment");
 		return false;
 	}
 
-	using CreateInterfaceFn = void *(__cdecl *)(const char *, int *);
-	auto factory = reinterpret_cast<CreateInterfaceFn>(
-		GetProcAddress(clientModule, "CreateInterface"));
+	auto factory = clientEnvironment->GetClientFactory();
 	if (!factory)
 	{
-		SetError(error, maxlength, "client.dll does not export CreateInterface");
+		SetError(error, maxlength, "No local client is available");
 		return false;
 	}
 
