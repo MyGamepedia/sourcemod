@@ -131,6 +131,59 @@ native void ServerCommand(const char[] format, any ...);
 native void ServerCommandEx(char[] buffer, int maxlen, const char[] format, any ...);
 
 /**
+ * Sends a command from the local Black Mesa client to its connected server
+ * via IVEngineClient::ServerCmd(command, true). The server handles it as
+ * input from that player, with the player's permissions. No reply is captured.
+ *
+ * @param format        Command format (up to 250 bytes after formatting).
+ * @param ...           Format arguments.
+ * @error               No local engine client or command too long.
+ */
+native void ExecuteLocalServerCommand(const char[] format, any ...);
+
+/**
+ * Queues input via IVEngineClient::ClientCmd on the local Black Mesa client.
+ * The engine applies FCVAR_CLIENTCMD_CAN_EXECUTE when filtering is enabled.
+ *
+ * @param format        Command format (up to 510 bytes after formatting).
+ * @param ...           Format arguments.
+ * @error               No local engine client or command too long.
+ */
+native void ExecuteLocalClientCommand(const char[] format, any ...);
+
+/**
+ * Queues local console input via IVEngineClient::ClientCmd_Unrestricted.
+ * Requires SourceMod running in the Black Mesa client process. No player
+ * slot, active map or server connection is required. The engine may forward
+ * commands to a connected server just as it does for typed input.
+ *
+ * Only use trusted command text. Never interpolate untrusted network data.
+ *
+ * @param format        Command format (up to 510 bytes after formatting).
+ * @param ...           Format arguments.
+ * @error               No local engine client or command too long.
+ */
+native void ExecuteLocalClientCommandUnrestricted(const char[] format, any ...);
+
+/**
+ * Executes local console input via IVEngineClient::ExecuteClientCmd and copies
+ * synchronous console output. Like ExecuteLocalClientCommandUnrestricted,
+ * this skips FCVAR_CLIENTCMD_CAN_EXECUTE. Only use trusted command text.
+ *
+ * This processes the shared command queue, so earlier commands may also print.
+ * Deferred output (including wait) is not captured. From a command handler,
+ * use RequestFrameClient first, since the engine skips nested queue processing.
+ *
+ * @param buffer        Output buffer, empty if nothing printed synchronously.
+ * @param maxlen        Buffer size in bytes including the terminator.
+ * @param format        Command format (up to 510 bytes after formatting).
+ * @param ...           Format arguments.
+ * @error               Invalid buffer, command too long, missing local client
+ *                      or unavailable/nested console capture.
+ */
+native void ExecuteLocalClientCommandEx(char[] buffer, int maxlen, const char[] format, any ...);
+
+/**
  * Inserts a server command at the beginning of the server command buffer.
  *
  * @param format        Formatting rules.

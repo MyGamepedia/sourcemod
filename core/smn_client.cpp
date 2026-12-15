@@ -33,8 +33,122 @@
 #include "sourcemod.h"
 #include "sourcemm_api.h"
 #if SOURCE_ENGINE == SE_BMS
+#include <ITranslator.h>
+#include <amtl/am-raii.h>
+#include <cdll_int.h>
 #include <icliententitylist.h>
+#include <icvar.h>
+#include <string>
+
+// Listen alongside the UI instead of replacing the process-wide spew callback.
+class LocalConsoleOutput final : public IConsoleDisplayFunc
+{
+public:
+	explicit LocalConsoleOutput(size_t limit) : limit_(limit) {}
+
+	void ColorPrint(const Color &, const char *text) override { Print(text); }
+	void DPrint(const char *text) override { Print(text); }
+	void Print(const char *text) override
+	{
+		size_t remaining = limit_ - output_.size();
+		if (remaining && text)
+			output_.append(text, strnlen(text, remaining));
+	}
+
+	void Clear() { output_.clear(); }
+	const char *Text() const { return output_.c_str(); }
+
+private:
+	size_t limit_;
+	std::string output_;
+};
+
 #endif
+
+enum class LocalCommandMode
+{
+	Server,
+	Client,
+	Unrestricted,
+	Capture
+};
+
+static cell_t RunLocalClientCommand(IPluginContext *context, const cell_t *params, LocalCommandMode mode)
+{
+#if SOURCE_ENGINE == SE_BMS
+	if (!g_bClientInEnvironment || !g_pEngineClient)
+		return context->ThrowNativeError("No local Black Mesa engine client available");
+
+	const bool capture = mode == LocalCommandMode::Capture;
+	static bool capturing = false;
+	if (capture)
+	{
+		if (!icvar || capturing)
+			return context->ThrowNativeError("Local console capture is unavailable or already active");
+		char *dest;
+		if (params[2] <= 0 || context->LocalToString(params[1], &dest) != SP_ERROR_NONE)
+			return context->ThrowNativeError("Invalid output buffer or length");
+	}
+
+	char command[512];
+	size_t length;
+	{
+		DetectExceptions eh(context);
+		auto previous = g_SourceMod.SetGlobalTarget(SOURCEMOD_SERVER_LANGUAGE);
+		length = g_SourceMod.FormatString(command, sizeof(command), context, params, capture ? 3 : 1);
+		g_SourceMod.SetGlobalTarget(previous);
+		if (eh.HasException())
+			return 0;
+	}
+	// ServerCmd formats "cmd %s" into a 255-byte buffer in Black Mesa.
+	if (mode == LocalCommandMode::Server && length > 250)
+		return context->ThrowNativeError("Server command exceeds 250 bytes");
+	if (length >= sizeof(command) - 1)
+		return context->ThrowNativeError("Local client command exceeds 510 bytes");
+
+	switch (mode)
+	{
+		case LocalCommandMode::Server:
+			g_pEngineClient->ServerCmd(command, true);
+			return 0;
+		case LocalCommandMode::Client:
+			g_pEngineClient->ClientCmd(command);
+			return 0;
+		case LocalCommandMode::Unrestricted:
+			g_pEngineClient->ClientCmd_Unrestricted(command);
+			return 0;
+		case LocalCommandMode::Capture:
+			break;
+	}
+
+	// Keep one extra byte so StringToLocalUTF8 can detect truncation.
+	LocalConsoleOutput output(params[2]);
+	{
+		capturing = true;
+		icvar->InstallConsoleDisplayFunc(&output);
+		auto cleanup = ke::MakeScopeGuard([&output]() {
+			icvar->RemoveConsoleDisplayFunc(&output);
+			capturing = false;
+		});
+		output.Clear(); // Installing a listener may flush older messages.
+		g_pEngineClient->ExecuteClientCmd(command);
+	}
+	const char *text = output.Text();
+	if (params[2] == 1 || !*text)
+		context->StringToLocal(params[1], params[2], "");
+	else
+		context->StringToLocalUTF8(params[1], params[2], text, nullptr);
+	return 0;
+#else
+	return context->ThrowNativeError("Local client commands require Black Mesa");
+#endif
+}
+
+template <LocalCommandMode mode>
+static cell_t LocalCommandNative(IPluginContext *context, const cell_t *params)
+{
+	return RunLocalClientCommand(context, params, mode);
+}
 
 static cell_t GetRealTimeClient(IPluginContext *, const cell_t *)
 {
@@ -189,6 +303,10 @@ static cell_t RequestFrameClient(IPluginContext *context, const cell_t *params)
 
 REGISTER_NATIVES(clientGlobalsNatives)
 {
+	{"ExecuteLocalClientCommand",             LocalCommandNative<LocalCommandMode::Client>},
+	{"ExecuteLocalClientCommandEx",           LocalCommandNative<LocalCommandMode::Capture>},
+	{"ExecuteLocalClientCommandUnrestricted", LocalCommandNative<LocalCommandMode::Unrestricted>},
+	{"ExecuteLocalServerCommand",             LocalCommandNative<LocalCommandMode::Server>},
 	{"GetAbsoluteFrameTimeClient",   GetAbsoluteFrameTimeClient},
 	{"GetEntityCountClient",         GetEntityCountClient},
 	{"GetFrameCountClient",          GetFrameCountClient},
