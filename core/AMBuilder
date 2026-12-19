@@ -4,6 +4,7 @@ import os
 project = builder.LibraryProject('sourcemod')
 
 project.sources += [
+  '../bridge/ContentPaths.cpp',
   'MenuStyle_Valve.cpp',
   'logic_bridge.cpp',
   'smn_entities.cpp',

@@ -37,6 +37,7 @@ for cxx in builder.targets:
     binary.compiler.cxxflags += ['/GR-']
 
   binary.sources += [
+    '../../bridge/ContentPaths.cpp',
     'common_logic.cpp',
     'smn_adt_array.cpp',
     'smn_sorting.cpp',
