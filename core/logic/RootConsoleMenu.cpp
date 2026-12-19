@@ -25,6 +25,7 @@
 // exceptions, found in LICENSE.txt (as of this writing, version JULY-31-2007),
 // or <http://www.sourcemod.net/license.php>.
 #include "RootConsoleMenu.h"
+#include "Content.h"
 #include <amtl/am-string.h>
 #include <sourcemod_version.h>
 #include <ISourceMod.h>
@@ -281,7 +282,7 @@ static bool sm_dump_handles(int client, const ICommandArgs *args)
 	const char *arg = args->Arg(1);
 	g_pSM->BuildPath(Path_Game, filename, sizeof(filename), "%s", arg);
 
-	fp = fopen(filename, "wt");
+	fp = bridge->content->PrepareWrite(filename) ? fopen(filename, "wt") : nullptr;
 	if (!fp) {
 		bridge->ConsolePrint("Failed to open \"%s\" for writing", filename);
 		return true;

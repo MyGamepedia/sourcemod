@@ -30,6 +30,7 @@
  */
 
 #include <time.h>
+#include "Content.h"
 #include <string.h>
 #include <stdlib.h>
 #include <iomanip>
@@ -711,6 +712,8 @@ static cell_t LogToFile(IPluginContext *pContext, const cell_t *params)
 
 	char path[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, path, sizeof(path), "%s", file);
+	if (!bridge->content->PrepareWrite(path, true))
+		return 0;
 
 	FILE *fp = fopen(path, "at");
 	if (!fp)
@@ -745,6 +748,8 @@ static cell_t LogToFileEx(IPluginContext *pContext, const cell_t *params)
 
 	char path[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, path, sizeof(path), "%s", file);
+	if (!bridge->content->PrepareWrite(path, true))
+		return 0;
 
 	FILE *fp = fopen(path, "at");
 	if (!fp)

@@ -205,6 +205,12 @@ public:
 	}
 } s_PawnEnvConfig;
 
+static void DiscoverBinaries()
+{
+	g_PluginSys.DiscoverPlugins();
+	g_Extensions.DiscoverExtensions();
+}
+
 static sm_logic_t logic =
 {
 	NULL,
@@ -230,6 +236,7 @@ static sm_logic_t logic =
 	logic_shutdown,
 	logic_SetJitEnabled,
 	logic_SetDebugMetadataFlags,
+	DiscoverBinaries,
 	&g_PluginSys,
 	&g_ShareSys,
 	&g_Extensions,

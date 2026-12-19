@@ -30,6 +30,7 @@
  */
 
 #include "extension.h"
+#include <IContentPaths.h>
 #include "TopMenuManager.h"
 #include "TopMenu.h"
 
@@ -211,6 +212,8 @@ static cell_t LoadTopMenuConfig(IPluginContext *pContext, const cell_t *params)
 
 	char path[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, path, sizeof(path), "%s", file);
+	if (auto *paths = SourceMod::IContentPaths::Request(sharesys, myself))
+		paths->ResolveRead(path);
 
 	return pMenu->LoadConfiguration(path, err_buf, params[4]) ? 1 : 0;
 }

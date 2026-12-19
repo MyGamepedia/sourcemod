@@ -41,6 +41,8 @@
 #include <IGameConfigs.h>
 #include "frame_hooks.h"
 #include "logic_bridge.h"
+#include "Content.h"
+#include <IContentPaths.h>
 #include "provider.h"
 #include <amtl/os/am-shared-library.h>
 #include <amtl/os/am-path.h>
@@ -51,6 +53,10 @@
 
 #if SOURCE_ENGINE == SE_BMS
 #include "ClientPlayerManager.h"
+#if defined PLATFORM_WINDOWS
+#include "BinaryChecks.h"
+static BinaryChecks s_BinaryChecks;
+#endif
 #include <deque>
 #include <ienginevgui.h>
 #include <cdll_int.h>
@@ -75,6 +81,17 @@ SH_DECL_MANUALHOOK0_void(ServerGameDLL_PostInit, 0, 0, 0);
 SourceModBase g_SourceMod;
 
 SourceHook::String g_BaseDir;
+SourceMod::ContentPaths g_Content;
+
+class ExtensionContentPaths final : public SourceMod::IContentPaths
+{
+public:
+	void ResolveRead(char *path) override { g_Content.ResolveRead(path); }
+	bool PrepareWrite(char *path) override { return g_Content.PrepareWrite(path); }
+	bool SharedPath(const char *local, char *shared) override { return g_Content.SharedPath(local, shared); }
+};
+
+static ExtensionContentPaths s_ExtensionContentPaths;
 ISourcePawnEnvironment *g_pPawnEnv = NULL;
 IdentityToken_t *g_pCoreIdent = NULL;
 IForward *g_pOnMapInit = nullptr;
@@ -217,6 +234,27 @@ bool SourceModBase::InitializeSourceMod(char *error, size_t maxlength, bool late
 	ke::path::Format(m_SMBaseDir, sizeof(m_SMBaseDir), "%s/%s", g_BaseDir.c_str(), basepath);
 	ke::path::Format(m_SMRelDir, sizeof(m_SMRelDir), "%s", basepath);
 
+#if SOURCE_ENGINE == SE_BMS && defined PLATFORM_WINDOWS
+	if (!g_Content.Initialize(gamepath, &g_SourceMod))
+	{
+		ke::SafeStrcpy(error, maxlength, "Cannot determine the SourceMod installation directory");
+		return false;
+	}
+	if (g_Content.Enabled())
+	{
+		for (const char *dir : {"data", "logs", "plugins", "extensions"})
+		{
+			char path[PLATFORM_MAX_PATH];
+			BuildPath(Path_SM, path, sizeof(path), "%s", dir);
+			if (!g_Content.PrepareDirectory(path))
+			{
+				ke::SafeSprintf(error, maxlength, "Cannot prepare %s (Windows error %lu)", path, GetLastError());
+				return false;
+			}
+		}
+	}
+#endif
+
 	if (!sCoreProviderImpl.LoadBridge(error, maxlength))
 	{
 		return false;
@@ -252,6 +290,17 @@ void SourceModBase::StartSourceMod(bool late)
 
 	/* Initialize CoreConfig to get the SourceMod base path properly - this parses core.cfg */
 	g_CoreConfig.Initialize();
+	if (g_Content.Enabled())
+		sharesys->AddInterface(nullptr, &s_ExtensionContentPaths);
+
+#if SOURCE_ENGINE == SE_BMS && defined PLATFORM_WINDOWS
+	// Startup callbacks and .autoload files can load DLLs before the first SMX.
+	if (g_Content.Enabled())
+	{
+		sCoreProviderImpl.startupBinaries = &s_BinaryChecks;
+		s_BinaryChecks.BeforeLoad();
+	}
+#endif
 
 	/* Notify! */
 	SMGlobalClass *pBase = SMGlobalClass::head;
@@ -310,7 +359,7 @@ void SourceModBase::StartSourceMod(bool late)
 
 	/* If we want to autoload, do that now */
 	const char *disabled = GetCoreConfigValue("DisableAutoUpdate");
-	if (disabled == NULL || strcasecmp(disabled, "yes") != 0)
+	if (!g_Content.Enabled() && (disabled == NULL || strcasecmp(disabled, "yes") != 0))
 	{
 		extsys->LoadAutoExtension("updater.ext." PLATFORM_LIB_EXT);
 	}
@@ -331,6 +380,9 @@ void SourceModBase::LoadInitialPlugins()
 	DoGlobalPluginLoads();
 	m_IsInitialPluginLoad = false;
 	m_DidInitialPluginLoad = true;
+#if SOURCE_ENGINE == SE_BMS && defined PLATFORM_WINDOWS
+	s_BinaryChecks.AfterLoad();
+#endif
 }
 
 #if SOURCE_ENGINE == SE_BMS
@@ -476,6 +528,9 @@ void SourceModBase::LevelInitPostEntityClient()
 		UpdateMaxClientsClient();
 		ClientPlayers::Synchronize(true);
 		s_OnMapStartClient->Execute();
+#if defined PLATFORM_WINDOWS
+		s_BinaryChecks.OnFirstMap();
+#endif
 	}
 }
 
@@ -511,7 +566,12 @@ void SourceModBase::FrameStageNotifyClient(ClientFrameStage_t stage)
 {
 	UpdateMaxClientsClient();
 	if (stage == FRAME_START)
+	{
+#if defined PLATFORM_WINDOWS
+		s_BinaryChecks.Poll();
+#endif
 		RunClientFrameActions();
+	}
 
 	if (m_ClientMapState == ClientMapState::None)
 		return;
@@ -788,6 +848,7 @@ void SourceModBase::DoGlobalPluginLoads()
 	BuildPath(Path_SM, config_path, 
 		sizeof(config_path),
 		"configs/plugin_settings.cfg");
+	g_Content.ResolveRead(config_path);
 	BuildPath(Path_SM, plugins_path,
 		sizeof(plugins_path),
 		"plugins");
@@ -854,6 +915,10 @@ size_t SourceModBase::BuildPath(PathType type, char *buffer, size_t maxlength, c
 
 void SourceModBase::CloseSourceMod()
 {
+#if SOURCE_ENGINE == SE_BMS && defined PLATFORM_WINDOWS
+	sCoreProviderImpl.startupBinaries = nullptr;
+	s_BinaryChecks.Shutdown();
+#endif
 	if (!sSourceModInitialized)
 		return;
 

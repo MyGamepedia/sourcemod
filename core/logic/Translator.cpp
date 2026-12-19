@@ -30,6 +30,7 @@
  */
 
 #include "common_logic.h"
+#include "Content.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -121,6 +122,7 @@ void CPhraseFile::ReparseFile()
 	SMCError err;
 	char path[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_SM, path, PLATFORM_MAX_PATH, "translations/%s", m_File.c_str());
+	bridge->content->ResolveRead(path);
 
 	//backwards compatibility shim
 	/* :HACKHACK: Change .cfg/.txt and vice versa for compatibility */
@@ -134,6 +136,7 @@ void CPhraseFile::ReparseFile()
 		} else if (strstr(path, ".txt")) {
 			UTIL_ReplaceAll(path, sizeof(path), ".txt", ".cfg", true);
 		}
+		bridge->content->ResolveRead(path);
 	}
 
 	SMCStates states;
@@ -164,6 +167,7 @@ void CPhraseFile::ReparseFile()
 			"translations/%s/%s",
 			code,
 			m_File.c_str());
+		bridge->content->ResolveRead(path);
 
 		/* Speculatively load these. */
 		if (!libsys->PathExists(path))
@@ -837,6 +841,7 @@ void Translator::RebuildLanguageDatabase()
 	/* Start anew */
 	char path[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_SM, path, sizeof(path), "configs/languages.cfg");
+	bridge->content->ResolveRead(path);
 
 	SMCError err;
 	SMCStates states;

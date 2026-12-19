@@ -30,6 +30,7 @@
  */
 
 #include <string.h>
+#include "Content.h"
 
 #include "common_logic.h"
 #include <ITextParsers.h>
@@ -253,6 +254,7 @@ static cell_t SMC_ParseFile(IPluginContext *pContext, const cell_t *params)
 
 	char path[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, path, sizeof(path), "%s", file);
+	bridge->content->ResolveRead(path);
 
 	SMCStates states;
 	SMCError p_err = textparsers->ParseFile_SMC(path, parse, &states);

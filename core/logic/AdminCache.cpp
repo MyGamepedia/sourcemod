@@ -30,6 +30,7 @@
  */
 
 #include <stdarg.h>
+#include "Content.h"
 #include <string.h>
 #include <assert.h>
 #include <ITextParsers.h>
@@ -88,6 +89,7 @@ private:
 
 		m_bFileNameLogged = false;
 		g_pSM->BuildPath(Path_SM, m_File, sizeof(m_File), "configs/admin_levels.cfg");
+		bridge->content->ResolveRead(m_File);
 
 		if ((error = textparsers->ParseFile_SMC(m_File, this, &states))
 			!= SMCError_Okay)

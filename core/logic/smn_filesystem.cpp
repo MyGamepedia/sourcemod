@@ -30,9 +30,12 @@
  */
 
 #include <assert.h>
+#include "Content.h"
 #include <sys/stat.h>
 #include <string.h>
 #include <filesystem>
+#include <set>
+#include <string>
 #include <IHandleSys.h>
 #include <ILibrarySys.h>
 #include <IPluginSys.h>
@@ -266,11 +269,56 @@ private:
 	FILE *fp_;
 };
 
-struct ValveDirectory
+// Keep VPKs and gameinfo search paths available without mounting Xenbase
+// as GAME (which would also expose addons/metamod.vdf to the engine).
+static bool UseContentPaths(const char *pathID)
 {
-	FileFindHandle_t hndl = -1;
-	char szFirstPath[PLATFORM_MAX_PATH];
-	bool bHandledFirstPath;
+	return bridge->content->Enabled() &&
+	       (!pathID || !strcasecmp(pathID, "GAME") || !strcasecmp(pathID, "MOD") ||
+	        !strcasecmp(pathID, "DEFAULT_WRITE_PATH") || !strcasecmp(pathID, "GAME_WRITE") ||
+	        !strcasecmp(pathID, "MOD_WRITE"));
+}
+
+static const char *ValveReadPath(const char *name, const char *pathID, char *local)
+{
+	if (UseContentPaths(pathID))
+	{
+		g_pSM->BuildPath(Path_Game, local, PLATFORM_MAX_PATH, "%s", name);
+		if (bridge->content->ResolveRead(local) || libsys->PathExists(local))
+			return local;
+	}
+	return name;
+}
+
+class ValveDirectory final : public IDirectory
+{
+public:
+	ValveDirectory(const char *wildcard, const char *pathID)
+	{
+		SetEntry(bridge->filesystem->FindFirstEx(wildcard, pathID, &handle_));
+	}
+
+	~ValveDirectory() override
+	{
+		if (handle_ != -1)
+			bridge->filesystem->FindClose(handle_);
+	}
+
+	bool MoreFiles() override { return name_[0] != 0; }
+	void NextEntry() override { SetEntry(bridge->filesystem->FindNext(handle_)); }
+	const char *GetEntryName() override { return name_; }
+	bool IsEntryDirectory() override { return bridge->filesystem->FindIsDirectory(handle_); }
+	bool IsEntryFile() override { return !IsEntryDirectory(); }
+	bool IsEntryValid() override { return MoreFiles(); }
+
+private:
+	void SetEntry(const char *name)
+	{
+		ke::SafeStrcpy(name_, sizeof(name_), name ? name : "");
+	}
+
+	FileFindHandle_t handle_ = -1;
+	char name_[PLATFORM_MAX_PATH];
 };
 
 class FileNatives : 
@@ -308,16 +356,9 @@ public:
 			FileObject *file = (FileObject *)object;
 			delete file;
 		}
-		else if (type == g_DirType)
+		else if (type == g_DirType || type == g_ValveDirType)
 		{
-			IDirectory *pDir = (IDirectory *)object;
-			libsys->CloseDirectory(pDir);
-		}
-		else if (type == g_ValveDirType)
-		{
-			ValveDirectory *valveDir = (ValveDirectory *)object;
-			bridge->filesystem->FindClose(valveDir->hndl);
-			delete valveDir;
+			libsys->CloseDirectory(static_cast<IDirectory *>(object));
 		}
 	}
 	virtual void AddLogHook(IPluginFunction *pFunc)
@@ -346,6 +387,67 @@ bool OnLogPrint(const char *msg)
 	return s_FileNatives.LogPrint(msg);
 }
 
+// Keep the stock directory handle contract. Visit local entries first and
+// suppress shared names already returned, including case-only duplicates.
+class ContentDirectory final : public IDirectory
+{
+	struct Less
+	{
+		bool operator()(const std::string &a, const std::string &b) const
+		{
+			return strcasecmp(a.c_str(), b.c_str()) < 0;
+		}
+	};
+
+public:
+	ContentDirectory(IDirectory *local, IDirectory *shared)
+	  : local_(local), shared_(shared)
+	{
+		SkipDuplicates();
+	}
+
+	bool MoreFiles() override { return Current()->MoreFiles(); }
+	const char *GetEntryName() override { return Current()->GetEntryName(); }
+	bool IsEntryDirectory() override { return Current()->IsEntryDirectory(); }
+	bool IsEntryFile() override { return Current()->IsEntryFile(); }
+	bool IsEntryValid() override { return Current()->IsEntryValid(); }
+
+	void NextEntry() override
+	{
+		if (local_->MoreFiles())
+			seen_.emplace(local_->GetEntryName());
+		Current()->NextEntry();
+		SkipDuplicates();
+	}
+
+private:
+	IDirectory *Current() { return local_->MoreFiles() ? local_.get() : shared_.get(); }
+
+	void SkipDuplicates()
+	{
+		if (!local_->MoreFiles())
+		{
+			while (shared_->MoreFiles() && seen_.count(shared_->GetEntryName()))
+				shared_->NextEntry();
+		}
+	}
+
+	std::unique_ptr<IDirectory> local_, shared_;
+	std::set<std::string, Less> seen_;
+};
+
+IDirectory *OpenContentDirectory(const char *local)
+{
+	IDirectory *first = libsys->OpenDirectory(local);
+	char path[PLATFORM_MAX_PATH];
+	if (!bridge->content->SharedPath(local, path))
+		return first;
+	IDirectory *second = libsys->OpenDirectory(path);
+	if (!first || !second)
+		return first ? first : second;
+	return new ContentDirectory(first, second);
+}
+
 static cell_t sm_OpenDirectory(IPluginContext *pContext, const cell_t *params)
 {
 	char *path;
@@ -361,8 +463,9 @@ static cell_t sm_OpenDirectory(IPluginContext *pContext, const cell_t *params)
 		return pContext->ThrowNativeError("Invalid path. An empty path string is not valid, use \".\" to refer to the current working directory.");
 	}
 	
-	Handle_t handle = 0;
-	
+	IDirectory *dir = nullptr;
+	HandleType_t type = g_DirType;
+
 	if (params[0] >= 2 && params[2])
 	{
 		size_t len = strlen(path);
@@ -376,36 +479,38 @@ static cell_t sm_OpenDirectory(IPluginContext *pContext, const cell_t *params)
 			return 0;
 		}
 		
-		ValveDirectory *valveDir = new ValveDirectory;
-		
-		const char *pFirst = bridge->filesystem->FindFirstEx(wildcardedPath, pathID, &valveDir->hndl);
-		if (!pFirst)
+		type = g_ValveDirType;
+		dir = new ValveDirectory(wildcardedPath, pathID);
+		if (!dir->MoreFiles())
 		{
-			delete valveDir;
-			return 0;
+			delete dir;
+			dir = nullptr;
 		}
-		else
+		if (UseContentPaths(pathID))
 		{
-			valveDir->bHandledFirstPath = false;
-			strncpy(valveDir->szFirstPath, pFirst, sizeof(valveDir->szFirstPath));
+			char local[PLATFORM_MAX_PATH];
+			g_pSM->BuildPath(Path_Game, local, sizeof(local), "%s", path);
+			char shared[PLATFORM_MAX_PATH];
+			if (bridge->content->SharedPath(local, shared) && libsys->IsPathDirectory(shared))
+			{
+				if (IDirectory *loose = OpenContentDirectory(local))
+					dir = dir ? new ContentDirectory(loose, dir) : loose;
+			}
 		}
-		
-		handle = handlesys->CreateHandle(g_ValveDirType, valveDir, pContext->GetIdentity(), g_pCoreIdent, NULL);
 	}
 	else
 	{
 		char realpath[PLATFORM_MAX_PATH];
 		g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", path);
-
-		IDirectory *pDir = libsys->OpenDirectory(realpath);
-		if (!pDir)
-		{
-			return 0;
-		}
-
-		handle = handlesys->CreateHandle(g_DirType, pDir, pContext->GetIdentity(), g_pCoreIdent, NULL);
+		dir = OpenContentDirectory(realpath);
 	}
-	
+
+	if (!dir)
+		return 0;
+
+	Handle_t handle = handlesys->CreateHandle(type, dir, pContext->GetIdentity(), g_pCoreIdent, NULL);
+	if (!handle)
+		delete dir;
 	return handle;
 }
 
@@ -420,7 +525,8 @@ static cell_t sm_ReadDirEntry(IPluginContext *pContext, const cell_t *params)
 	sec.pOwner = NULL;
 	sec.pIdentity = g_pCoreIdent;
 
-	if ((herr=handlesys->ReadHandle(hndl, g_DirType, &sec, &pTempDir)) == HandleError_None)
+	if ((herr=handlesys->ReadHandle(hndl, g_DirType, &sec, &pTempDir)) == HandleError_None ||
+	    (herr=handlesys->ReadHandle(hndl, g_ValveDirType, &sec, &pTempDir)) == HandleError_None)
 	{
 		IDirectory *pDir = (IDirectory *)pTempDir;
 		if (!pDir->MoreFiles())
@@ -453,51 +559,6 @@ static cell_t sm_ReadDirEntry(IPluginContext *pContext, const cell_t *params)
 
 		pDir->NextEntry();
 	}
-	else if ((herr=handlesys->ReadHandle(hndl, g_ValveDirType, &sec, &pTempDir)) == HandleError_None)
-	{
-		ValveDirectory *valveDir = (ValveDirectory *)pTempDir;
-		
-		const char *pEntry = NULL;
-		if (!valveDir->bHandledFirstPath)
-		{
-			if (valveDir->szFirstPath[0])
-			{
-				pEntry = valveDir->szFirstPath;
-			}
-		}
-		else
-		{
-			pEntry = bridge->filesystem->FindNext(valveDir->hndl);
-		}
-		
-		valveDir->bHandledFirstPath = true;
-		
-		// No more entries
-		if (!pEntry)
-		{
-			return 0;
-		}
-		
-		if ((err=pContext->StringToLocalUTF8(params[2], params[3], pEntry, NULL))
-			!= SP_ERROR_NONE)
-		{
-			return pContext->ThrowNativeErrorEx(err, NULL);
-		}
-
-		cell_t *filetype;
-		if ((err=pContext->LocalToPhysAddr(params[4], &filetype)) != SP_ERROR_NONE)
-		{
-			pContext->ThrowNativeErrorEx(err, NULL);
-			return 0;
-		}
-
-		if (bridge->filesystem->FindIsDirectory(valveDir->hndl))
-		{
-			*filetype = 1;
-		} else {
-			*filetype = 2;
-		}		
-	}
 	else
 	{
 		return pContext->ThrowNativeError("Invalid file handle %x (error %d)", hndl, herr);
@@ -524,11 +585,26 @@ static cell_t sm_OpenFile(IPluginContext *pContext, const cell_t *params)
 	if (params[0] <= 2 || !params[3]) {
 		char realpath[PLATFORM_MAX_PATH];
 		g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", name);
+		if (mode[0] == 'r' && !strchr(mode, '+'))
+			bridge->content->ResolveRead(realpath);
+		else if (!bridge->content->PrepareWrite(realpath, mode[0] != 'w'))
+			return 0;
 		file = SystemFile::Open(realpath, mode);
 	} else {
 		char *pathID;
 		pContext->LocalToStringNULL(params[4], &pathID);
-		file = ValveFile::Open(name, mode, pathID);
+		char local[PLATFORM_MAX_PATH];
+		const char *target = name;
+		if (mode[0] == 'r' && !strchr(mode, '+'))
+			target = ValveReadPath(name, pathID, local);
+		else if (UseContentPaths(pathID))
+		{
+			g_pSM->BuildPath(Path_Game, local, sizeof(local), "%s", name);
+			if (!bridge->content->PrepareWrite(local, mode[0] != 'w'))
+				return 0;
+			target = local;
+		}
+		file = ValveFile::Open(target, mode, pathID);
 	}
 
 	if (!file)
@@ -552,12 +628,20 @@ static cell_t sm_DeleteFile(IPluginContext *pContext, const cell_t *params)
 	{
 		char realpath[PLATFORM_MAX_PATH];
 		g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", name);
+		if (!bridge->content->PrepareWrite(realpath, false, false))
+			return 0;
 		return SystemFile::Delete(realpath);
 	}
 	else
 	{
 		char *pathID;
 		pContext->LocalToStringNULL(params[3], &pathID);
+		if (UseContentPaths(pathID))
+		{
+			char local[PLATFORM_MAX_PATH];
+			g_pSM->BuildPath(Path_Game, local, sizeof(local), "%s", name);
+			return bridge->content->PrepareWrite(local, false, false) && SystemFile::Delete(local);
+		}
 		return ValveFile::Delete(name, pathID);
 	}
 }
@@ -613,11 +697,13 @@ static cell_t sm_FileExists(IPluginContext *pContext, const cell_t *params)
 		if (params[0] >= 3)
 			pContext->LocalToStringNULL(params[3], &pathID);
 		
-		return bridge->filesystem->FileExists(name, pathID) ? 1 : 0;
+		char local[PLATFORM_MAX_PATH];
+		return bridge->filesystem->FileExists(ValveReadPath(name, pathID, local), pathID) ? 1 : 0;
 	}
 
 	char realpath[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", name);
+	bridge->content->ResolveRead(realpath);
 #ifdef PLATFORM_WINDOWS
 	struct _stat s;
 	if (_stat(realpath, &s) != 0)
@@ -654,14 +740,21 @@ static cell_t sm_RenameFile(IPluginContext *pContext, const cell_t *params)
 		char *pathID;
 		pContext->LocalToStringNULL(params[4], &pathID);
 		
-		bridge->filesystem->RenameFile(oldpath, newpath, pathID);
-		return 1;
+		if (!UseContentPaths(pathID))
+		{
+			bridge->filesystem->RenameFile(oldpath, newpath, pathID);
+			return 1;
+		}
 	}
 
 	char new_realpath[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, new_realpath, sizeof(new_realpath), "%s", newpath);
 	char old_realpath[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, old_realpath, sizeof(old_realpath), "%s", oldpath);
+	if (!bridge->content->PrepareWrite(new_realpath))
+		return 0;
+	if (!bridge->content->PrepareWrite(old_realpath, false, false))
+		return 0;
 
 #ifdef PLATFORM_WINDOWS
 	return (MoveFileExA(old_realpath, new_realpath, MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING)) ? 1 : 0;
@@ -702,7 +795,15 @@ static cell_t sm_CopyFile(IPluginContext *pContext, const cell_t *params)
 		char *destPathID;
 		pContext->LocalToStringNULL(params[5], &destPathID);
 
-		ValveFile *src = ValveFile::Open(oldpath, "rb", sourcePathID);
+		char source[PLATFORM_MAX_PATH], dest[PLATFORM_MAX_PATH];
+		if (UseContentPaths(destPathID))
+		{
+			g_pSM->BuildPath(Path_Game, dest, sizeof(dest), "%s", newpath);
+			if (!bridge->content->PrepareWrite(dest))
+				return 0;
+			newpath = dest;
+		}
+		ValveFile *src = ValveFile::Open(ValveReadPath(oldpath, sourcePathID, source), "rb", sourcePathID);
 		if (!src)
 			return 0;
 
@@ -723,6 +824,9 @@ static cell_t sm_CopyFile(IPluginContext *pContext, const cell_t *params)
 	g_pSM->BuildPath(Path_Game, new_realpath, sizeof(new_realpath), "%s", newpath);
 	char old_realpath[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, old_realpath, sizeof(old_realpath), "%s", oldpath);
+	if (!bridge->content->PrepareWrite(new_realpath))
+		return 0;
+	bridge->content->ResolveRead(old_realpath);
 
 	std::error_code ec;
 	std::filesystem::copy_file(old_realpath, new_realpath,
@@ -745,11 +849,13 @@ static cell_t sm_DirExists(IPluginContext *pContext, const cell_t *params)
 		char *pathID;
 		pContext->LocalToStringNULL(params[3], &pathID);
 		
-		return bridge->filesystem->IsDirectory(name, pathID) ? 1 : 0;
+		char local[PLATFORM_MAX_PATH];
+		return bridge->filesystem->IsDirectory(ValveReadPath(name, pathID, local), pathID) ? 1 : 0;
 	}
 
 	char realpath[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", name);
+	bridge->content->ResolveRead(realpath);
 #ifdef PLATFORM_WINDOWS
 	struct _stat s;
 	if (_stat(realpath, &s) != 0)
@@ -787,13 +893,16 @@ static cell_t sm_FileSize(IPluginContext *pContext, const cell_t *params)
 		if (params[0] >= 3)
 			pContext->LocalToStringNULL(params[3], &pathID);
 		
-		if (!bridge->filesystem->FileExists(name, pathID))
+		char local[PLATFORM_MAX_PATH];
+		const char *target = ValveReadPath(name, pathID, local);
+		if (!bridge->filesystem->FileExists(target, pathID))
 			return -1;
-		return bridge->filesystem->Size(name, pathID);
+		return bridge->filesystem->Size(target, pathID);
 	}
 
 	char realpath[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", name);
+	bridge->content->ResolveRead(realpath);
 #ifdef PLATFORM_WINDOWS
 	struct _stat s;
 	if (_stat(realpath, &s) != 0)
@@ -818,6 +927,8 @@ static cell_t sm_SetFilePermissions(IPluginContext *pContext, const cell_t *para
 
 	pContext->LocalToString(params[1], &name);
 	g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", name);
+	if (!bridge->content->PrepareWrite(realpath, false, false))
+		return 0;
 
 #if defined PLATFORM_WINDOWS
 	int mask = 0;
@@ -843,6 +954,7 @@ static cell_t sm_GetFilePermissions(IPluginContext *pContext, const cell_t *para
 
 	pContext->LocalToString(params[1], &name);
 	g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", name);
+	bridge->content->ResolveRead(realpath);
 
 	cell_t *mask;
 	pContext->LocalToPhysAddr(params[2], &mask);
@@ -879,6 +991,12 @@ static cell_t sm_CreateDirectory(IPluginContext *pContext, const cell_t *params)
 		char *pathID;
 		pContext->LocalToStringNULL(params[4], &pathID);
 		
+		if (UseContentPaths(pathID))
+		{
+			char local[PLATFORM_MAX_PATH];
+			g_pSM->BuildPath(Path_Game, local, sizeof(local), "%s", name);
+			return bridge->content->PrepareWrite(local) && libsys->CreateFolder(local);
+		}
 		if (bridge->filesystem->IsDirectory(name, pathID))
 			return 0;
 		
@@ -892,6 +1010,8 @@ static cell_t sm_CreateDirectory(IPluginContext *pContext, const cell_t *params)
 	
 	char realpath[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", name);
+	if (!bridge->content->PrepareWrite(realpath))
+		return 0;
 
 #if defined PLATFORM_WINDOWS
 	return mkdir(realpath) == 0;
@@ -907,6 +1027,8 @@ static cell_t sm_RemoveDir(IPluginContext *pContext, const cell_t *params)
 
 	char realpath[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", name);
+	if (!bridge->content->PrepareWrite(realpath, false, false))
+		return 0;
 
 	return (rmdir(realpath)) ? 0 : 1;
 }
@@ -1043,6 +1165,7 @@ static cell_t sm_GetFileTime(IPluginContext *pContext, const cell_t *params)
 	time_t time_val;
 	char realpath[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", name);
+	bridge->content->ResolveRead(realpath);
 
 	if (!libsys->FileTime(realpath, (FileTimeType)params[2], &time_val))
 	{

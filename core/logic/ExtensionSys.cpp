@@ -30,6 +30,7 @@
  */
 
 #include <stdlib.h>
+#include "Content.h"
 
 #include <memory>
 
@@ -67,31 +68,21 @@ CRemoteExtension::CRemoteExtension(IExtensionInterface *pAPI, const char *filena
 	m_pAPI = pAPI;
 }
 
-CLocalExtension::CLocalExtension(const char *filename, bool bRequired)
+// Try all engine-specific and generic variants within one root before
+// consulting the next one, including the legacy compatibility names.
+static void FindExtensionBinary(const char *base, const char *filename, char *path)
 {
-	m_PlId = 0;
-	m_pLib = NULL;
-
-	char path[PLATFORM_MAX_PATH];
-
 	/* Special case for new bintools binary */
 	if (strcmp(filename, "bintools.ext") == 0)
 	{
-		g_pSM->BuildPath(Path_SM,
-			path,
-			PLATFORM_MAX_PATH,
-			"extensions/" PLATFORM_ARCH_FOLDER "%s." PLATFORM_LIB_EXT,
-			filename);
+		libsys->PathFormat(path, PLATFORM_MAX_PATH, "%s/" PLATFORM_ARCH_FOLDER "%s." PLATFORM_LIB_EXT,
+		                   base, filename);
 	}
 	else
 	{
 		/* Zeroth, see if there is an engine specific build in the new place. */
-		g_pSM->BuildPath(Path_SM,
-			path,
-			PLATFORM_MAX_PATH,
-			"extensions/" PLATFORM_ARCH_FOLDER "%s.%s." PLATFORM_LIB_EXT,
-			filename,
-			bridge->gamesuffix);
+		libsys->PathFormat(path, PLATFORM_MAX_PATH, "%s/" PLATFORM_ARCH_FOLDER "%s.%s." PLATFORM_LIB_EXT,
+		                   base, filename, bridge->gamesuffix);
 
 		if (!libsys->IsPathFile(path))
 		{
@@ -101,44 +92,59 @@ CLocalExtension::CLocalExtension(const char *filename, bool bRequired)
 				|| strcmp(bridge->gamesuffix, "2.hl2dm") == 0
 				)
 			{
-				g_pSM->BuildPath(Path_SM,
-					path,
-					PLATFORM_MAX_PATH,
-					"extensions/" PLATFORM_ARCH_FOLDER "%s.2.ep2v." PLATFORM_LIB_EXT,
-					filename);
+				libsys->PathFormat(path, PLATFORM_MAX_PATH, "%s/" PLATFORM_ARCH_FOLDER "%s.2.ep2v." PLATFORM_LIB_EXT,
+				                   base, filename);
 			}
 			else if (strcmp(bridge->gamesuffix, "2.nd") == 0)
 			{
-				g_pSM->BuildPath(Path_SM,
-					path,
-					PLATFORM_MAX_PATH,
-					"extensions/" PLATFORM_ARCH_FOLDER "%s.2.l4d2." PLATFORM_LIB_EXT,
-					filename);
+				libsys->PathFormat(path, PLATFORM_MAX_PATH, "%s/" PLATFORM_ARCH_FOLDER "%s.2.l4d2." PLATFORM_LIB_EXT,
+				                   base, filename);
 			}
 
 			//Try further
 			if (!libsys->IsPathFile(path))
 			{
 				/* First see if there is an engine specific build! */
-				g_pSM->BuildPath(Path_SM,
-					path,
-					PLATFORM_MAX_PATH,
-					"extensions/" PLATFORM_ARCH_FOLDER "auto.%s/%s." PLATFORM_LIB_EXT,
-					filename,
-					bridge->gamesuffix);
+				libsys->PathFormat(path, PLATFORM_MAX_PATH, "%s/" PLATFORM_ARCH_FOLDER "auto.%s/%s." PLATFORM_LIB_EXT,
+				                   base, filename, bridge->gamesuffix);
 
 				/* Try the "normal" version */
 				if (!libsys->IsPathFile(path))
 				{
-					g_pSM->BuildPath(Path_SM,
-						path,
-						PLATFORM_MAX_PATH,
-						"extensions/" PLATFORM_ARCH_FOLDER "%s." PLATFORM_LIB_EXT,
-						filename);
+					libsys->PathFormat(path, PLATFORM_MAX_PATH, "%s/" PLATFORM_ARCH_FOLDER "%s." PLATFORM_LIB_EXT,
+					                   base, filename);
 				}
 			}
 		}
 	}
+}
+
+CLocalExtension::CLocalExtension(const char *filename, bool bRequired)
+{
+	m_PlId = 0;
+	m_pLib = NULL;
+
+	if (bridge->startupBinaries)
+	{
+		if (const char *path = bridge->startupBinaries->Find(filename))
+		{
+			Initialize(filename, path, bRequired);
+			return;
+		}
+	}
+
+	char path[PLATFORM_MAX_PATH], local[PLATFORM_MAX_PATH], shared[PLATFORM_MAX_PATH];
+	g_pSM->BuildPath(Path_SM, local, sizeof(local), "extensions");
+	if (bridge->content->SharedPath(local, shared))
+	{
+		FindExtensionBinary(shared, filename, path);
+		if (libsys->IsPathFile(path))
+		{
+			Initialize(filename, path, bRequired);
+			return;
+		}
+	}
+	FindExtensionBinary(local, filename, path);
 	Initialize(filename, path, bRequired);
 }
 
@@ -161,6 +167,9 @@ bool CRemoteExtension::Load(char *error, size_t maxlength)
 
 bool CLocalExtension::Load(char *error, size_t maxlength)
 {
+	// Record a required request even if the file disappeared before OpenLibrary.
+	if (bridge->startupBinaries && IsRequired())
+		bridge->startupBinaries->SetActive(GetPath(), true);
 	m_pLib = libsys->OpenLibrary(m_Path.c_str(), error, maxlength);
 
 	if (m_pLib == NULL)
@@ -221,6 +230,9 @@ bool CLocalExtension::Load(char *error, size_t maxlength)
 		return false;
 	}
 
+	// Optional requests are tracked only when they actually loaded.
+	if (bridge->startupBinaries && !IsRequired())
+		bridge->startupBinaries->SetActive(GetPath(), true);
 	return true;
 }
 
@@ -522,47 +534,90 @@ void CExtensionManager::Shutdown()
 	m_bAllPluginsLoaded = false;
 }
 
-void CExtensionManager::TryAutoload()
+// Index the BMS variants that the normal resolver could select, including
+// auto.<name>.ext/2.bms.dll. Do not treat helper libraries as extensions.
+static void DiscoverExtension(const char *base, const char *entry, bool directory)
 {
-	char path[PLATFORM_MAX_PATH];
+	char name[PLATFORM_MAX_PATH];
+	if (directory)
+	{
+		if (strncasecmp(entry, "auto.", 5))
+			return;
+		ke::SafeStrcpy(name, sizeof(name), entry + 5);
+	}
+	else
+	{
+		ke::SafeStrcpy(name, sizeof(name), entry);
+		char *dot = strrchr(name, '.');
+		if (!dot || strcasecmp(dot + 1, PLATFORM_LIB_EXT))
+			return;
+		*dot = '\0';
+		size_t len = strlen(name);
+		size_t suffix = strlen(bridge->gamesuffix);
+		if (len > suffix && name[len - suffix - 1] == '.' &&
+		    !strcasecmp(name + len - suffix, bridge->gamesuffix))
+			name[len - suffix - 1] = '\0';
+	}
 
-	g_pSM->BuildPath(Path_SM, path, sizeof(path), "extensions");
-
-	std::unique_ptr<IDirectory> pDir(libsys->OpenDirectory(path));
-	if (!pDir)
+	size_t len = strlen(name);
+	if (len <= 4 || strcasecmp(name + len - 4, ".ext") || !strcasecmp(name, "updater.ext"))
 		return;
 
-	const char *lfile;
-	size_t len;
-	while (pDir->MoreFiles())
+	char path[PLATFORM_MAX_PATH];
+	FindExtensionBinary(base, name, path);
+	if (libsys->IsPathFile(path))
+		bridge->startupBinaries->Add(name, path, false);
+}
+
+void CExtensionManager::DiscoverExtensions()
+{
+	ScanExtensionRoots(true);
+}
+
+void CExtensionManager::TryAutoload()
+{
+	if (bridge->startupBinaries && bridge->IsInitialPluginLoad())
 	{
-		if (pDir->IsEntryDirectory())
-		{
-			pDir->NextEntry();
-			continue;
-		}
+		for (size_t i = 0; i < m_StartupAutoload.size(); ++i)
+			LoadAutoExtension(m_StartupAutoload[i].c_str());
+		m_StartupAutoload.clear();
+		return;
+	}
+	ScanExtensionRoots(false);
+}
 
-		lfile = pDir->GetEntryName();
-		len = strlen(lfile);
-		if (len <= 9) /* size of ".autoload" */
-		{
-			pDir->NextEntry();
-			continue;
-		}
+void CExtensionManager::ScanExtensionRoots(bool discover)
+{
+	char path[PLATFORM_MAX_PATH], shared[PLATFORM_MAX_PATH];
+	g_pSM->BuildPath(Path_SM, path, sizeof(path), "extensions");
+	if (bridge->content->SharedPath(path, shared))
+		ScanExtensions(shared, discover);
+	ScanExtensions(path, discover);
+}
 
-		if (strcmp(&lfile[len - 9], ".autoload") != 0)
-		{
-			pDir->NextEntry();
+void CExtensionManager::ScanExtensions(const char *path, bool discover)
+{
+	std::unique_ptr<IDirectory> dir(libsys->OpenDirectory(path));
+	if (!dir)
+		return;
+
+	for (; dir->MoreFiles(); dir->NextEntry())
+	{
+		const char *entry = dir->GetEntryName();
+		if (discover)
+			DiscoverExtension(path, entry, dir->IsEntryDirectory());
+
+		size_t len = strlen(entry);
+		if (dir->IsEntryDirectory() || len <= 9 || strcmp(entry + len - 9, ".autoload"))
 			continue;
-		}
 
 		char file[PLATFORM_MAX_PATH];
-		len = ke::SafeStrcpy(file, sizeof(file), lfile);
-		strcpy(&file[len - 9], ".ext");
-
-		LoadAutoExtension(file);
-		
-		pDir->NextEntry();
+		len = ke::SafeStrcpy(file, sizeof(file), entry);
+		strcpy(file + len - 9, ".ext");
+		if (discover)
+			m_StartupAutoload.push_back(file);
+		else
+			LoadAutoExtension(file);
 	}
 }
 
@@ -578,9 +633,14 @@ IExtension *CExtensionManager::LoadAutoExtension(const char *path, bool bErrorOn
 		return LoadAutoExtension(path2, bErrorOnMissing);
 	}
 
+	if (bridge->content->Enabled() && !strcasecmp(path, "updater.ext"))
+		return nullptr;
+
 	IExtension *pAlready;
 	if ((pAlready=FindExtensionByFile(path)) != NULL)
 	{
+		if (bridge->startupBinaries && bErrorOnMissing && !pAlready->IsExternal())
+			bridge->startupBinaries->SetActive(static_cast<CExtension *>(pAlready)->GetPath(), true);
 		return pAlready;
 	}
 
@@ -674,6 +734,12 @@ IExtension *CExtensionManager::LoadExtension(const char *file, char *error, size
 		ke::SafeStrcpy(path2, sizeof(path2), file);
 		path2[strlen(file) - strlen(PLATFORM_LIB_EXT) - 1] = '\0';
 		return LoadExtension(path2, error, maxlength);
+	}
+
+	if (bridge->content->Enabled() && !strcasecmp(file, "updater.ext"))
+	{
+		ke::SafeStrcpy(error, maxlength, "The updater is disabled for Xenbase");
+		return nullptr;
 	}
 
 	IExtension *pAlready;
@@ -780,6 +846,9 @@ bool CExtensionManager::UnloadExtension(IExtension *_pExt)
 
 	if (m_Libs.find(pExt) == m_Libs.end())
 		return false;
+
+	if (bridge->startupBinaries && pExt->IsLoaded() && !pExt->IsExternal())
+		bridge->startupBinaries->SetActive(pExt->GetPath(), false);
 
 	/* Tell it to unload */
 	if (pExt->IsLoaded())

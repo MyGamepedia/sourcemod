@@ -77,6 +77,7 @@ struct sm_logic_t
 	void            (*Shutdown)();
 	void            (*SetJitEnabled)(bool enabled);
 	void            (*SetDebugMetadataFlags)(int flags);
+	void            (*DiscoverBinaries)();
 	IScriptManager	*scripts;
 	IShareSys		*sharesys;
 	IExtensionSys	*extsys;

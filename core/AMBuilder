@@ -123,6 +123,8 @@ for sdk_target in SM.sdk_targets:
 
   if sdk['name'] == 'bms':
     binary.sources += ['ClientPlayerManager.cpp']
+    if cxx.target.platform == 'windows':
+      binary.sources += ['BinaryChecks.cpp']
 
   if sdk['name'] != 'blade':
     binary.sources += [

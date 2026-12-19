@@ -30,6 +30,7 @@
  */
 
 #include <sh_list.h>
+#include "Content.h"
 #include <sm_namehashset.h>
 #include "common_logic.h"
 #include "CellArray.h"
@@ -87,6 +88,7 @@ public:
 	void OnSourceModAllInitialized()
 	{
 		g_pSM->BuildPath(Path_SM, m_ConfigFile, sizeof(m_ConfigFile), "configs/maplists.cfg");
+		bridge->content->ResolveRead(m_ConfigFile);
 	}
 	void OnSourceModShutdown()
 	{
@@ -594,6 +596,7 @@ private:
 
 		char realpath[PLATFORM_MAX_PATH];
 		g_pSM->BuildPath(Path_Game, realpath, sizeof(realpath), "%s", pMapList->path);
+		bool shared = bridge->content->ResolveRead(realpath);
 
 		if (!libsys->FileTime(realpath, FileTime_LastChange, &last_time)
 			|| last_time > pMapList->last_modified_time)
@@ -603,7 +606,7 @@ private:
 			cell_t *blk;
 			char buffer[255];
 
-			if ((fp = bridge->filesystem->Open(pMapList->path, "rt", "GAME")) == NULL)
+			if ((fp = bridge->filesystem->Open(shared ? realpath : pMapList->path, "rt", "GAME")) == NULL)
 			{
 				return false;
 			}

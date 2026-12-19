@@ -30,6 +30,7 @@
  */
 
 #include "Database.h"
+#include "Content.h"
 #include "ISourceMod.h"
 #include "HandleSys.h"
 #include "ExtensionSys.h"
@@ -74,6 +75,7 @@ void DBManager::OnSourceModAllInitialized()
 	g_ShareSys.AddInterface(NULL, this);
 
 	g_pSM->BuildPath(Path_SM, m_Filename, sizeof(m_Filename), "configs/databases.cfg");
+	bridge->content->ResolveRead(m_Filename);
 	m_Builder.SetPath(m_Filename);
 
 	/*

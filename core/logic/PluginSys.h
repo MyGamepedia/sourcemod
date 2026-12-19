@@ -106,6 +106,7 @@ public:
 	PluginType GetType();
 	SourcePawn::IPluginContext *GetBaseContext();
 	const char *GetFilename();
+	const char *GetBinaryPath() const { return m_fullpath; }
 	bool IsDebugging();
 	PluginStatus GetStatus();
 	PluginStatus Status() const;
@@ -257,6 +258,7 @@ private:
 private:
 	// This information is static for the lifetime of the plugin.
 	char m_filename[PLATFORM_MAX_PATH];
+	char m_fullpath[PLATFORM_MAX_PATH];
 	unsigned int m_serial;
 
 	PluginStatus m_status;
@@ -340,6 +342,7 @@ public: //IScriptManager
 	IPluginIterator *GetPluginIterator();
 	void AddPluginsListener(IPluginsListener *listener);
 	void RemovePluginsListener(IPluginsListener *listener);
+	void DiscoverPlugins();
 	void LoadAll(const char *config_path, const char *plugins_path);
 	void RefreshAll();
 	SMPlugin *FindPluginByOrder(unsigned num) {
@@ -440,10 +443,8 @@ private:
 
 	void LoadAutoPlugin(const char *plugin);
 
-	/**
-	 * Recursively loads all plugins in the given directory.
-	 */
-	void LoadPluginsFromDir(const char *basedir, const char *localdir);
+	void ScanPlugins(const char *basedir, bool discover);
+	void ScanPluginDir(const char *basedir, const char *localdir, bool discover);
 
 	/**
 	 * Adds a plugin object.  This is wrapped by LoadPlugin functions.
@@ -460,7 +461,8 @@ private:
 	bool RequireExtensions(CPlugin *pPlugin);
 	bool FindOrRequirePluginDeps(CPlugin *pPlugin);
 
-	void UnloadPluginImpl(CPlugin *plugin);
+	bool RequestUnload(CPlugin *plugin, bool refresh);
+	void UnloadPluginImpl(CPlugin *plugin, bool refresh);
 	void ReloadPluginImpl(int id, const char filename[], PluginType ptype, bool print);
 
 	void Purge(CPlugin *plugin);

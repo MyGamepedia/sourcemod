@@ -51,6 +51,7 @@ struct ServerGlobals
 
 namespace SourceMod {
 
+class ContentPaths;
 class ISourceMod;
 class IVEngineServerBridge;
 class IFileSystemBridge;
@@ -64,10 +65,22 @@ class ICommandArgs;
 
 typedef ke::Function<bool(int client, const ICommandArgs*)> CommandFunc;
 
+// Private bridge. Paths and their storage belong to the engine-specific core.
+class IStartupBinaries
+{
+public:
+	virtual void Add(const char *name, const char *path, bool plugin) = 0;
+	virtual const char *PluginAt(size_t index) const = 0;
+	virtual const char *Find(const char *name) const = 0;
+	virtual void SetActive(const char *path, bool active) = 0;
+};
+
 class CoreProvider
 {
 public:
 	/* Objects */
+	ContentPaths    *content;
+	IStartupBinaries *startupBinaries = nullptr;
 	ISourceMod		*sm;
 	IVEngineServerBridge *engine;
 	IFileSystemBridge *filesystem;

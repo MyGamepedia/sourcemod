@@ -41,6 +41,7 @@
 #include "Logger.h"
 #include "TimerSys.h"
 #include "logic_bridge.h"
+#include "Content.h"
 #include "PlayerManager.h"
 #include "HalfLife2.h"
 #include "MenuManager.h"
@@ -461,6 +462,7 @@ CoreProviderImpl sCoreProviderImpl;
 CoreProviderImpl::CoreProviderImpl()
 {
 	this->sm = &g_SourceMod;
+	this->content = &g_Content;
 	this->engine = &engine_wrapper;
 	this->filesystem = &fs_wrapper;
 	this->playerInfo = &playerinfo_wrapper;
@@ -768,6 +770,12 @@ bool CoreProviderImpl::LoadBridge(char *error, size_t maxlength)
 		sizeof(file),
 		"%s/bin/" PLATFORM_ARCH_FOLDER "sourcemod.logic." PLATFORM_LIB_EXT,
 		g_SourceMod.GetSourceModPath());
+
+	if (g_Content.Enabled())
+	{
+		g_SMAPI->PathFormat(file, sizeof(file), "%s/addons/sourcemod/bin/" PLATFORM_ARCH_FOLDER
+		                   "sourcemod.logic." PLATFORM_LIB_EXT, g_Content.SharedRoot());
+	}
 
 	char myerror[255];
 	logic_ = ke::SharedLib::Open(file, myerror, sizeof(myerror));

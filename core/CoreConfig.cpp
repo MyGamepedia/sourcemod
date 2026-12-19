@@ -37,6 +37,7 @@
 #include "Logger.h"
 #include "frame_hooks.h"
 #include "logic_bridge.h"
+#include "Content.h"
 #include "compat_wrappers.h"
 #include "PlayerManager.h"
 #include <sourcemod_version.h>
@@ -332,6 +333,8 @@ void CoreConfig::Initialize()
 			ke::path::Format(filePath, sizeof(filePath), "%s/%s", g_SourceMod.GetGamePath(), sm_corecfgfile.GetDefault());
 		}
 	}
+
+	g_Content.ResolveRead(filePath);
 
 	/* Reset cached key values */
 	m_KeyValues.clear();

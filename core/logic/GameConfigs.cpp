@@ -28,6 +28,7 @@
  */
 
 #include "common_logic.h"
+#include "Content.h"
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
@@ -341,6 +342,7 @@ static void LoadSteamGameIdentity()
 
 	char path[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_SM, path, sizeof(path), "configs/steamids.txt");
+	bridge->content->ResolveRead(path);
 	if (!libsys->PathExists(path))
 		return;
 
@@ -395,6 +397,7 @@ static inline time_t GetFileModTime(const char *path)
 {
 	char filepath[PLATFORM_MAX_PATH];
 	g_pSM->BuildPath(Path_SM, filepath, sizeof(filepath), "gamedata/%s.txt", path);
+	bridge->content->ResolveRead(filepath);
 #ifdef PLATFORM_WINDOWS
 	struct _stat64 s;
 	if (_stat64(filepath, &s) != 0)
@@ -1100,6 +1103,7 @@ bool CGameConfig::Reparse(char *error, size_t maxlength)
 
 	/* See if we can use the extended gamedata format. */
 	g_pSM->BuildPath(Path_SM, path, sizeof(path), "gamedata/%s/master.games.txt", m_File);
+	bridge->content->ResolveRead(path);
 	if (!libsys->PathExists(path))
 	{
 		/* Nope, use the old mechanism. */
@@ -1111,6 +1115,7 @@ bool CGameConfig::Reparse(char *error, size_t maxlength)
 
 		/* Allow customization. */
 		g_pSM->BuildPath(Path_SM, path, sizeof(path), "gamedata/custom/%s.txt", m_File);
+		bridge->content->ResolveRead(path);
 		if (libsys->PathExists(path))
 		{
 			ke::SafeSprintf(path, sizeof(path), "custom/%s.txt", m_File);
@@ -1178,7 +1183,7 @@ bool CGameConfig::Reparse(char *error, size_t maxlength)
 
 	/* Parse the contents of the 'custom' directory */
 	g_pSM->BuildPath(Path_SM, path, sizeof(path), "gamedata/%s/custom", m_File);
-	IDirectory *customDir = libsys->OpenDirectory(path);
+	IDirectory *customDir = OpenContentDirectory(path);
 
 	if (!customDir)
 	{
@@ -1225,6 +1230,7 @@ bool CGameConfig::EnterFile(const char *file, char *error, size_t maxlength)
 	SMCStates state = {0, 0};
 
 	g_pSM->BuildPath(Path_SM, m_CurFile, sizeof(m_CurFile), "gamedata/%s", file);
+	bridge->content->ResolveRead(m_CurFile);
 
 	const char *pEngine[2] = { m_pBaseEngine, m_pEngine };
 

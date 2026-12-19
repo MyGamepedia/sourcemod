@@ -38,6 +38,7 @@
 #include <KeyValues.h>
 #include "utlbuffer.h"
 #include "logic_bridge.h"
+#include "Content.h"
 
 HandleType_t g_KeyValueType;
 
@@ -812,6 +813,14 @@ static cell_t smn_KeyValuesToFile(IPluginContext *pCtx, const cell_t *params)
 
 	pCtx->LocalToString(params[2], &path);
 
+	char local[PLATFORM_MAX_PATH];
+	if (g_Content.Enabled())
+	{
+		g_SourceMod.BuildPath(Path_Game, local, sizeof(local), "%s", path);
+		if (!g_Content.PrepareWrite(local))
+			return 0;
+		path = local;
+	}
 	return pStk->pCurRoot.front()->SaveToFile(basefilesystem, path);
 }
 
@@ -836,6 +845,13 @@ static cell_t smn_FileToKeyValues(IPluginContext *pCtx, const cell_t *params)
 	pCtx->LocalToString(params[2], &path);
 
 	kv = pStk->pCurRoot.front();
+	char local[PLATFORM_MAX_PATH];
+	if (g_Content.Enabled())
+	{
+		g_SourceMod.BuildPath(Path_Game, local, sizeof(local), "%s", path);
+		if (g_Content.ResolveRead(local) || basefilesystem->FileExists(local))
+			path = local;
+	}
 	return g_HL2.KVLoadFromFile(kv, basefilesystem, path);
 }
 

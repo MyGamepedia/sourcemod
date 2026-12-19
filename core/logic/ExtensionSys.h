@@ -179,6 +179,7 @@ public:
 		return m_bAllPluginsLoaded;
 	}
 	void AddDependency(IExtension *pSource, const char *file, bool required, bool autoload);
+	void DiscoverExtensions();
 	void TryAutoload();
 	void AddLibrary(IExtension *pSource, const char *library);
 	bool LibraryExists(const char *library);
@@ -197,8 +198,11 @@ public:
 	}
 private:
 	CExtension *FindByOrder(unsigned int num);
+	void ScanExtensionRoots(bool discover);
+	void ScanExtensions(const char *path, bool discover);
 private:
 	List<CExtension *> m_Libs;
+	CVector<SourceHook::String> m_StartupAutoload;
 	bool m_bAllPluginsLoaded;
 };
 

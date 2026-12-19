@@ -30,6 +30,7 @@
  */
 
 #include <stdio.h>
+#include "Content.h"
 #include <stdarg.h>
 #include "PluginSys.h"
 #include "ShareSys.h"
@@ -195,10 +196,21 @@ Handle_t CPlugin::GetMyHandle()
 CPlugin *CPlugin::Create(const char *file)
 {
 	char fullpath[PLATFORM_MAX_PATH];
-	g_pSM->BuildPath(Path_SM, fullpath, sizeof(fullpath), "plugins/%s", file);
+	auto *startup = bridge->startupBinaries;
+	const char *planned = startup ? startup->Find(file) : nullptr;
+	if (planned)
+		ke::SafeStrcpy(fullpath, sizeof(fullpath), planned);
+	else
+	{
+		g_pSM->BuildPath(Path_SM, fullpath, sizeof(fullpath), "plugins/%s", file);
+		bridge->content->ResolveRead(fullpath, true);
+	}
+	if (startup)
+		startup->SetActive(fullpath, true);
 	FILE *fp = fopen(fullpath, "rb");
 
 	CPlugin *pPlugin = new CPlugin(file);
+	ke::SafeStrcpy(pPlugin->m_fullpath, sizeof(pPlugin->m_fullpath), fullpath);
 
 	if (!fp) {
 		pPlugin->EvictWithError(Plugin_BadLoad, "Unable to open file");
@@ -531,11 +543,8 @@ void CPlugin::Call_OnLibraryAdded(const char *lib)
 // Only called during plugin construction.
 bool CPlugin::TryCompile()
 {
-	char fullpath[PLATFORM_MAX_PATH];
-	g_pSM->BuildPath(Path_SM, fullpath, sizeof(fullpath), "plugins/%s", m_filename);
-
 	char loadmsg[255];
-	m_pRuntime.reset(g_pPawnEnv->LoadBinaryFromFile(fullpath, loadmsg, sizeof(loadmsg)));
+	m_pRuntime.reset(g_pPawnEnv->LoadBinaryFromFile(m_fullpath, loadmsg, sizeof(loadmsg)));
 	if (!m_pRuntime) {
 		EvictWithError(Plugin_BadLoad, "Unable to load plugin (%s)", loadmsg);
 		return false;
@@ -685,8 +694,7 @@ bool CPlugin::IsRunnable()
 
 time_t CPlugin::GetFileTimeStamp()
 {
-	char path[PLATFORM_MAX_PATH];
-	g_pSM->BuildPath(Path_SM, path, sizeof(path), "plugins/%s", m_filename);
+	const char *path = m_fullpath;
 #ifdef PLATFORM_WINDOWS
 	struct _stat s;
 	if (_stat(path, &s) != 0)
@@ -897,6 +905,13 @@ void CPluginManager::Shutdown()
 	UnloadAll();
 }
 
+void CPluginManager::DiscoverPlugins()
+{
+	char path[PLATFORM_MAX_PATH];
+	g_pSM->BuildPath(Path_SM, path, sizeof(path), "plugins");
+	ScanPlugins(path, true);
+}
+
 void CPluginManager::LoadAll(const char *config_path, const char *plugins_path)
 {
 	LoadAll_FirstPass(config_path, plugins_path);
@@ -911,10 +926,29 @@ void CPluginManager::LoadAll_FirstPass(const char *config, const char *basedir)
 {
 	/* First read in the database of plugin settings */
 	m_AllPluginsLoaded = false;
-	LoadPluginsFromDir(basedir, NULL);
+	if (bridge->startupBinaries && bridge->IsInitialPluginLoad())
+	{
+		for (size_t i = 0; ; ++i)
+		{
+			const char *plugin = bridge->startupBinaries->PluginAt(i);
+			if (!plugin)
+				break;
+			LoadAutoPlugin(plugin);
+		}
+		return;
+	}
+	ScanPlugins(basedir, false);
 }
 
-void CPluginManager::LoadPluginsFromDir(const char *basedir, const char *localpath)
+void CPluginManager::ScanPlugins(const char *basedir, bool discover)
+{
+	char shared[PLATFORM_MAX_PATH];
+	if (bridge->content->SharedPath(basedir, shared) && libsys->IsPathDirectory(shared))
+		ScanPluginDir(shared, NULL, discover);
+	ScanPluginDir(basedir, NULL, discover);
+}
+
+void CPluginManager::ScanPluginDir(const char *basedir, const char *localpath, bool discover)
 {
 	char base_path[PLATFORM_MAX_PATH];
 
@@ -953,7 +987,7 @@ void CPluginManager::LoadPluginsFromDir(const char *basedir, const char *localpa
 			} else {
 				libsys->PathFormat(new_local, sizeof(new_local), "%s/%s", localpath, dir->GetEntryName());
 			}
-			LoadPluginsFromDir(basedir, new_local);
+			ScanPluginDir(basedir, new_local, discover);
 		} else if (dir->IsEntryFile()) {
 			const char *name = dir->GetEntryName();
 			size_t len = strlen(name);
@@ -968,7 +1002,14 @@ void CPluginManager::LoadPluginsFromDir(const char *basedir, const char *localpa
 				} else {
 					libsys->PathFormat(plugin, sizeof(plugin), "%s/%s", localpath, name);
 				}
-				LoadAutoPlugin(plugin);
+				// A shared plugin shadows a mod plugin with the same logical name.
+				char shared[PLATFORM_MAX_PATH];
+				char local[PLATFORM_MAX_PATH];
+				libsys->PathFormat(local, sizeof(local), "%s/%s", base_path, name);
+				if (discover)
+					bridge->startupBinaries->Add(plugin, local, true);
+				else if (!bridge->content->SharedPath(local, shared) || !libsys->IsPathFile(shared))
+					LoadAutoPlugin(plugin);
 			}
 		}
 		dir->NextEntry();
@@ -1491,7 +1532,11 @@ void CPluginManager::TryRefreshDependencies(CPlugin *pPlugin)
 
 bool CPluginManager::UnloadPlugin(IPlugin *plugin)
 {
-	CPlugin *pPlugin = (CPlugin *)plugin;
+	return RequestUnload(static_cast<CPlugin *>(plugin), false);
+}
+
+bool CPluginManager::RequestUnload(CPlugin *pPlugin, bool refresh)
+{
 
 	// Should not be recursively removing.
 	assert(m_plugins.contains(pPlugin));
@@ -1516,14 +1561,14 @@ bool CPluginManager::UnloadPlugin(IPlugin *plugin)
 
 	if (any_active) {
 		pPlugin->SetWaitingToUnload();
-		ScheduleTaskForNextFrame([this, pPlugin]() -> void {
-			UnloadPluginImpl(pPlugin);
+		ScheduleTaskForNextFrame([this, pPlugin, refresh]() -> void {
+			UnloadPluginImpl(pPlugin, refresh);
 		});
 		return false;
 	}
 
 	// No need to schedule an unload, we can unload immediately.
-	UnloadPluginImpl(pPlugin);
+	UnloadPluginImpl(pPlugin, refresh);
 	return true;
 }
 
@@ -1561,8 +1606,12 @@ void CPluginManager::Purge(CPlugin *plugin)
 		(*iter)->OnPluginDestroyed(plugin);
 }
 
-void CPluginManager::UnloadPluginImpl(CPlugin *pPlugin)
+void CPluginManager::UnloadPluginImpl(CPlugin *pPlugin, bool refresh)
 {
+	// Refresh also unloads plugins whose files have vanished. That must
+	// not exempt the missing path from the first-map check.
+	if (bridge->startupBinaries && !refresh && pPlugin->IsRunnable())
+		bridge->startupBinaries->SetActive(pPlugin->GetBinaryPath(), false);
 	m_plugins.remove(pPlugin);
 	m_LoadLookup.remove(pPlugin->GetFilename());
 
@@ -2182,7 +2231,7 @@ void CPluginManager::RefreshAll()
 	for (PluginIter iter(m_plugins); !iter.done(); iter.next()) {
 		CPlugin *pl = (*iter);
 		if (pl->HasUpdatedFile())
-			UnloadPlugin(pl);
+			RequestUnload(pl, true);
 	}
 }
 

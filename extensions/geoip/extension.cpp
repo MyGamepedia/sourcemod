@@ -35,6 +35,7 @@
 #include <cmath>
 #include "extension.h"
 #include "geoip_util.h"
+#include <IContentPaths.h>
 
 // Log a message if the database is older than the set amount of days.
 #define DATABASE_MAX_AGE 90
@@ -48,18 +49,11 @@ MMDB_s mmdb;
 
 SMEXT_LINK(&g_GeoIP);
 
-bool GeoIP_Extension::SDK_OnLoad(char *error, size_t maxlength, bool late)
+// Choose the newest database within one root. A mod database always wins.
+static void FindDatabase(const char *directory, char *result)
 {
-	if (mmdb.filename) // Already loaded.
-	{
-		return true;
-	}
-
-	char m_GeoipDir[PLATFORM_MAX_PATH], m_GeoipDb[PLATFORM_MAX_PATH] = {0};
-	g_pSM->BuildPath(Path_SM, m_GeoipDir, sizeof(m_GeoipDir), "configs/geoip");
-
 	time_t modTime = 0;
-	IDirectory *dir = libsys->OpenDirectory(m_GeoipDir);
+	IDirectory *dir = libsys->OpenDirectory(directory);
 
 	if (dir) 
 	{
@@ -77,18 +71,38 @@ bool GeoIP_Extension::SDK_OnLoad(char *error, size_t maxlength, bool late)
 
 				if (len >= 5 && strcmp(&name[len-5], ".mmdb") == 0)
 				{
-					libsys->PathFormat(database, sizeof(database), "%s/%s", m_GeoipDir, name);
+					libsys->PathFormat(database, sizeof(database), "%s/%s", directory, name);
 
 					if (libsys->FileTime(database, FileTime_LastChange, &mtime) && mtime > modTime)
 					{
 						modTime = mtime;
-						ke::SafeStrcpy(m_GeoipDb, sizeof(m_GeoipDb), database);
+						ke::SafeStrcpy(result, PLATFORM_MAX_PATH, database);
 					}
 				}
 			}
 			dir->NextEntry();
 		}
 		libsys->CloseDirectory(dir);
+	}
+}
+
+bool GeoIP_Extension::SDK_OnLoad(char *error, size_t maxlength, bool late)
+{
+	if (mmdb.filename) // Already loaded.
+	{
+		return true;
+	}
+
+	char m_GeoipDir[PLATFORM_MAX_PATH], m_GeoipDb[PLATFORM_MAX_PATH] = {0};
+	g_pSM->BuildPath(Path_SM, m_GeoipDir, sizeof(m_GeoipDir), "configs/geoip");
+
+	FindDatabase(m_GeoipDir, m_GeoipDb);
+	if (!m_GeoipDb[0])
+	{
+		char shared[PLATFORM_MAX_PATH];
+		auto *paths = SourceMod::IContentPaths::Request(sharesys, myself);
+		if (paths && paths->SharedPath(m_GeoipDir, shared))
+			FindDatabase(shared, m_GeoipDb);
 	}
 
 	if (m_GeoipDb[0] != '\0')
